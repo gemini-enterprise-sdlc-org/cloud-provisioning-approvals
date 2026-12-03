@@ -1,0 +1,320 @@
+{
+  "schema_version": "1.5.0",
+  "workload_slug": "gov-procurement-isv-radar",
+  "request_type": "brownfield_repo_review",
+  "github_org": "gemini-enterprise-sdlc-org",
+  "solution_repo": "gov-procurement-isv-radar",
+  "git_branch": "feat/google-workspace-native-mcp",
+  "git_tag": "GCP_DEPLOYED_VERSION",
+  "expected_commit_sha": "6aeef4e912fe3b5a8a32250434f01ba41e5f0019",
+  "source_commit_sha": "6aeef4e912fe3b5a8a32250434f01ba41e5f0019",
+  "commits_ahead_of_main": 1,
+  "commits_behind_main": 0,
+  "compare_against_main_url": "https://github.com/gemini-enterprise-sdlc-org/gov-procurement-isv-radar/compare/main...GCP_DEPLOYED_VERSION",
+  "target_gcp_project": "ernani-demo-argolis",
+  "region": "us-central1",
+  "provisioner_service_account": "sdlc-provisioner-sa@ernani-demo-argolis.iam.gserviceaccount.com",
+  "deploy_target": {
+    "mode": "vertex_agent_engine_inplace_update",
+    "reaper_policy": "protect_inplace",
+    "code_pr_url": "https://github.com/gemini-enterprise-sdlc-org/gov-procurement-isv-radar/pull/1",
+    "code_pr_branch": "feat/google-workspace-native-mcp",
+    "existing_target": {
+      "reasoning_engine_id": "5308590847850184704",
+      "reasoning_engine_resource_name": "projects/270170641495/locations/us-central1/reasoningEngines/5308590847850184704",
+      "region": "us-central1",
+      "cloud_run_service": "",
+      "cloud_run_region": "us-central1",
+      "companion_cloud_run_services": [
+        {
+          "service": "gov-sow-validator-mcp",
+          "region": "southamerica-east1",
+          "source_dir": "mcp_servers/sow_validator_mcp",
+          "uri": "https://gov-sow-validator-mcp-i4phrsxfrq-rj.a.run.app"
+        },
+        {
+          "service": "gov-pncp-lexml-mcp",
+          "region": "southamerica-east1",
+          "source_dir": "mcp_servers/pncp_lexml_mcp",
+          "uri": "https://gov-pncp-lexml-mcp-i4phrsxfrq-rj.a.run.app"
+        }
+      ],
+      "preserve_iam_and_iap": true
+    }
+  },
+  "reaper_policy": "protect_inplace",
+  "budget_brl": 0.0,
+  "budget_optional": true,
+  "ttl": "indefinido",
+  "ttl_mode": "indefinite",
+  "ttl_minutes": 0,
+  "approver_lgtm_and_ttl_required": true,
+  "estimated_daily_cost_brl": 6.38,
+  "estimated_monthly_cost_brl": 191.4,
+  "portfolio_cost_forecast": {
+    "currency": "BRL",
+    "portfolio_total_daily_brl": 6.38,
+    "portfolio_total_monthly_brl": 191.4,
+    "shared_pools": {
+      "gclb": {
+        "resource": "sdlc-shared-gclb",
+        "active_slugs": 1,
+        "monthly_brl": 139.2,
+        "daily_brl": 4.64
+      }
+    },
+    "portfolio_workloads": [
+      {
+        "workload_slug": "gov-procurement-isv-radar",
+        "is_proposed": true,
+        "database_type": "none",
+        "enable_redis": false,
+        "has_separate_bff": false,
+        "dedicated_monthly_brl": 52.2,
+        "dedicated_daily_brl": 1.74,
+        "shared_monthly_brl": 139.2,
+        "shared_daily_brl": 4.64,
+        "shared_breakdown_monthly_brl": {
+          "gclb": 139.2
+        },
+        "shared_share_pct": {
+          "gclb": 100.0
+        },
+        "estimated_daily_cost_brl": 6.38,
+        "estimated_monthly_cost_brl": 191.4,
+        "accrued_cost_brl": 0.0,
+        "budget_brl": null,
+        "estimated_days_until_budget_cap": null,
+        "ttl": "indefinido"
+      }
+    ]
+  },
+  "gclb_nip_io_edge_contract": {
+    "project_prefix": "gov-procurement-isv-rada",
+    "gclb_load_balancing_scheme": "EXTERNAL_MANAGED",
+    "http_to_https_redirect": "301 MOVED_PERMANENTLY_DEFAULT (Port 80 -> Port 443)",
+    "ssl_certificate_strategy": "Google Certificate Manager (Load Balancer Authorization) para os 2 subdomínio(s) .nip.io + Certificado Bootstrap TLS Primary Fallback (zero reset de handshake durante PROVISIONING)",
+    "domains": {
+      "frontend": "https://gov-procurement-isv-rada-frontend.<gclb_ip>.nip.io",
+      "api": "https://gov-procurement-isv-rada-api.<gclb_ip>.nip.io"
+    },
+    "tier_backends": {
+      "frontend_spa": {
+        "mode": "STATIC_SPA_GCS_BACKEND_BUCKET_NO_CONTAINER",
+        "gcs_bucket": "sdlc-spa-gov-procurement-isv-rada-270170641495",
+        "website_support": {
+          "main_page_suffix": "index.html",
+          "not_found_page": "index.html"
+        },
+        "backend_bucket": "gov-procurement-isv-rada-spa-be",
+        "cloud_cdn_enabled": true,
+        "same_origin_api_l7_route": "/api/* -> BackendService API no URL Map do GCLB"
+      },
+      "serverless_functions_v2": {
+        "enabled": false,
+        "function_name": null,
+        "runtime": "Cloud Run Functions v2 (GEN_2 + Eventarc Pub/Sub & GCS Object Finalize)",
+        "monitored_uploads_bucket": "sdlc-uploads-gov-procurement-isv-rada-270170641495",
+        "monitored_prefix": "incoming/"
+      },
+      "app_storage_uploads": {
+        "gcs_bucket": "sdlc-uploads-gov-procurement-isv-rada-270170641495",
+        "access_mode": "PRIVATE (public_access_prevention = enforced, UBLA = true)",
+        "upload_patterns": [
+          "V4 Signed URLs (PUT/GET 15m via IAM signBlob sem chave JSON)",
+          "Cloud Run v2 Native GCS FUSE Volume Mount (/mnt/uploads) para apps legadas"
+        ],
+        "file_watch_trigger": "OBJECT_FINALIZE (prefix 'incoming/') -> Pub/Sub 'gov-procurement-isv-rada-events' (+ DLQ 'gov-procurement-isv-rada-dlq') -> Cloud Run Function v2 'gov-procurement-isv-rada-fn'"
+      },
+      "pubsub_isolated_topics": [
+        "gov-procurement-isv-rada-events",
+        "gov-procurement-isv-rada-dlq"
+      ],
+      "gke_future_roadmap": {
+        "enabled_now": false,
+        "cluster_name": "sdlc-shared-gke-autopilot",
+        "mode": "GKE Autopilot Shared Cluster + ComputeClass / Taint Node Isolation per Project",
+        "anti_drift_maintenance": "Release Channel REGULAR + Recurring Maintenance Window (Ter-Qui 02:00-06:00 BRT)"
+      },
+      "api": {
+        "mode": "CLOUD_RUN_V2_SERVICE",
+        "service_name": "gov-procurement-isv-radar-api",
+        "backend_service": "gov-procurement-isv-rada-api-be",
+        "ingress": "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER",
+        "cloud_armor_waf": "gov-procurement-isv-rada-waf"
+      }
+    }
+  },
+  "database_type": "none",
+  "shared_sql_instance": null,
+  "volumetric_sql_sizing": null,
+  "enable_redis": false,
+  "shared_redis_isolation": null,
+  "shared_backing_discovery": {
+    "sql_instance_name": "",
+    "sql_already_exists": null,
+    "sql_state": "UNKNOWN_OFFLINE",
+    "sql_activation_policy": "",
+    "sql_reconciliation_action": "DYNAMIC_CHECK_AND_IMPORT_AT_APPLY_TIME",
+    "sql_idle_policy_note": "",
+    "redis_instance_name": "",
+    "redis_already_exists": null,
+    "redis_state": "NOT_REQUESTED",
+    "redis_idle_policy_note": ""
+  },
+  "finops_rateio_contract": {
+    "policy": "SINGLETON_ENGINE_PER_PROJECT_WITH_PROPORTIONAL_RATEIO",
+    "database_type": "none",
+    "shared_sql_instance": null,
+    "dedicated_logical_database": null,
+    "formula": "Custo_App_i = (Custo_Servidor_CPU_RAM * Compute_Share_i) + (Custo_Disco_IOPS * Storage_Share_i)",
+    "telemetry_sources": "N/A (stateless)",
+    "audit_rateio_sql": "",
+    "redis_sharing": null,
+    "idle_policy": null
+  },
+  "observability_sre": {
+    "alert_emails": [
+      "ernanimartins@google.com"
+    ],
+    "slo_availability_goal": 0.995,
+    "slo_latency_p95_ms": 1500,
+    "dashboard_provisioned_by_terraform": true,
+    "alerts_provisioned_by_terraform": [
+      "http_5xx_error_spike",
+      "high_p95_latency"
+    ]
+  },
+  "teardown_mode": "protect_inplace_no_destroy",
+  "sarif_security_verdict": "PASS",
+  "approval_status": "PENDING_LGTM_AND_TTL",
+  "requested_by": "admin@ernanimartins.altostrat.com",
+  "requested_at_utc": "2026-12-03T23:37:42Z",
+  "business_justification": "Atualização do PR #1 (branch feat/google-workspace-native-mcp) com criação de app/tools/workspace_exporter.py sobre app/tools/workspace_mcp_client.py para exportação 100% nativa Google Workspace (Docs, Sheets 5 abas, Slides 16:9 8 slides), preservando isolamento fail-closed e testes verdes, para redeploy in-place protegido contra reaper no Vertex AI Agent Engine 5308590847850184704.",
+  "platform_standard_exception_justification": "",
+  "agent_llm_models": {
+    "orchestrator_llm_model": "gemini-4-neon",
+    "synthesis_llm_model": "gemini-4-neon",
+    "diagram_image_model": "gemini-3.1-flash-image (fallback: gemini-2.5-flash-image)",
+    "calibrated_decisions_model": "gemini-decision-1",
+    "vertex_location": "global",
+    "agents": [
+      {
+        "agent_name": "Orquestrador Central EA/PE",
+        "origin_role": "Coordenação Zero-Trust & Roteamento A2A",
+        "subagent_id": "sdlc_factory",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "RBAC Fail-Closed + Callback Multimodal de Anexos"
+      },
+      {
+        "agent_name": "Agente de Requisitos",
+        "origin_role": "Descoberta e requisitos",
+        "subagent_id": "prd_discovery_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Síntese estruturada PRD/Spec: gemini-4-neon"
+      },
+      {
+        "agent_name": "Agente de Arquitetura",
+        "origin_role": "Arquiteto GCP",
+        "subagent_id": "gcp_fabric_architect_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Diagramas 4K: gemini-3.1-flash-image (fallback: gemini-2.5-flash-image)"
+      },
+      {
+        "agent_name": "Agente de Compliance",
+        "origin_role": "Raio-X dos sistemas atuais",
+        "subagent_id": "github_iac_publisher_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Calibrated Decision Gate: gemini-decision-1"
+      },
+      {
+        "agent_name": "Agente de Implementação",
+        "origin_role": "Fábrica de aplicações",
+        "subagent_id": "antigravity_fullstack_factory_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Síntese Full-Stack & Evolução Day-2: gemini-4-neon"
+      },
+      {
+        "agent_name": "Agente de Segurança",
+        "origin_role": "Inspetor de segurança",
+        "subagent_id": "security_anti_slop_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Scanners determinísticos AST/SARIF (Semgrep OSS + Trivy OSS)"
+      }
+    ],
+    "by_key": {
+      "sdlc_factory": {
+        "agent_name": "Orquestrador Central EA/PE",
+        "origin_role": "Coordenação Zero-Trust & Roteamento A2A",
+        "subagent_id": "sdlc_factory",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "RBAC Fail-Closed + Callback Multimodal de Anexos"
+      },
+      "prd_discovery_agent": {
+        "agent_name": "Agente de Requisitos",
+        "origin_role": "Descoberta e requisitos",
+        "subagent_id": "prd_discovery_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Síntese estruturada PRD/Spec: gemini-4-neon"
+      },
+      "gcp_fabric_architect_agent": {
+        "agent_name": "Agente de Arquitetura",
+        "origin_role": "Arquiteto GCP",
+        "subagent_id": "gcp_fabric_architect_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Diagramas 4K: gemini-3.1-flash-image (fallback: gemini-2.5-flash-image)"
+      },
+      "brownfield_compliance_audit": {
+        "agent_name": "Agente de Compliance",
+        "origin_role": "Raio-X dos sistemas atuais",
+        "subagent_id": "github_iac_publisher_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Calibrated Decision Gate: gemini-decision-1"
+      },
+      "antigravity_fullstack_factory_agent": {
+        "agent_name": "Agente de Implementação",
+        "origin_role": "Fábrica de aplicações",
+        "subagent_id": "antigravity_fullstack_factory_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Síntese Full-Stack & Evolução Day-2: gemini-4-neon"
+      },
+      "security_anti_slop_agent": {
+        "agent_name": "Agente de Segurança",
+        "origin_role": "Inspetor de segurança",
+        "subagent_id": "security_anti_slop_agent",
+        "llm_model": "gemini-4-neon",
+        "auxiliary_engine": "Scanners determinísticos AST/SARIF (Semgrep OSS + Trivy OSS)"
+      }
+    }
+  },
+  "integrity_seal": {
+    "version": "1.0",
+    "algorithm": "HMAC-SHA256",
+    "sealed_by": "sdlc-adk-agent-engine",
+    "canonical_fields": [
+      "schema_version",
+      "workload_slug",
+      "request_type",
+      "github_org",
+      "solution_repo",
+      "git_branch",
+      "git_tag",
+      "expected_commit_sha",
+      "target_gcp_project",
+      "region",
+      "provisioner_service_account",
+      "deploy_target",
+      "budget_brl",
+      "ttl",
+      "ttl_minutes",
+      "database_type",
+      "enable_redis",
+      "observability_sre",
+      "teardown_mode",
+      "sarif_security_verdict"
+    ],
+    "canonical_payload_sha256": "76532b6e153ab07f32e397a354263daff0da4bc2adca6d62169cc6d6eed0c86a",
+    "companion_docs_sha256": "4a9f2dee0131b425930ec289e45a403bd4edbbfb3fafed8aa4f47faba3b6c190",
+    "hmac_sha256_signature": "f6e2f386031f8c07ea2262f695e33c6758efeedb523e4d913078d1a0a3ed2d5b"
+  }
+}
