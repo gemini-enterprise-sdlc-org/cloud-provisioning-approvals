@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Deterministic FinOps, Shared Singleton DB, SRE Alerting, LGTM+TTL & Tag Lock Gatekeeper.
+"""Deterministic FinOps, Target-Aware Deploy, Shared Singleton DB, SRE Alerting, LGTM+TTL & Tag Lock Gatekeeper.
 
 Enforces:
   1. Optional requester `budget_brl` (validated when > 0; may be overridden or cleared by approver `LGTM budget=...`).
   2. Optional requester `ttl` at PR opening (`pending_approver`, finite `5m..90d`, or `indefinido`).
      At `pre-deploy`, requires an explicit resolved TTL (finite OR `indefinido`) from the human approver!
-  3. Mandatory `observability_sre.alert_emails` (>= 1 valid recipient e-mail for Cloud Monitoring alerts).
-  4. Valid singleton `database_type` ('postgresql', 'mysql', 'sqlserver', or 'none').
-  5. Dual-pinning on `GCP_DEPLOYED_VERSION` tag + immutable `expected_commit_sha` (anti-TOCTOU) + Anti-Drift HMAC seal.
-  6. Required `PRD.md` (greenfield) or `ARCHITECTURE_REVIEW.md` (brownfield) + `APPROVAL_REQUEST.md`.
+  3. Target-aware `deploy_target` block (backward-compatible default: `cloud_run_sandbox_new` / `ephemeral_sandbox`):
+     - `cloud_run_sandbox_new`: ephemeral sandbox provisioning (`teardown_mode == "terraform_destroy_workload_only"`).
+     - `vertex_agent_engine_inplace_update`: requires `existing_target.reasoning_engine_id` & `existing_target.region`,
+       strict `reaper_policy == "protect_inplace"`, and `teardown_mode in {"terraform_destroy_workload_only", "protect_inplace_no_destroy"}`.
+     - `cloud_run_inplace_update`: requires `existing_target.cloud_run_service` & `existing_target.cloud_run_region`,
+       strict `reaper_policy == "protect_inplace"`, and `teardown_mode in {"terraform_destroy_workload_only", "protect_inplace_no_destroy"}`.
+  4. Mandatory `observability_sre.alert_emails` (>= 1 valid recipient e-mail for Cloud Monitoring alerts).
+  5. Valid singleton `database_type` ('postgresql', 'mysql', 'sqlserver', or 'none').
+  6. Dual-pinning on `GCP_DEPLOYED_VERSION` tag + immutable `expected_commit_sha` (anti-TOCTOU) + Anti-Drift HMAC seal.
+  7. Required `PRD.md` (greenfield) or `ARCHITECTURE_REVIEW.md` (brownfield) + `APPROVAL_REQUEST.md`.
 """
 
 from __future__ import annotations
@@ -34,6 +40,32 @@ _SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,40}[a-z0-9]$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{2,80}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_REGION_RE = re.compile(r"^[a-z]+-[a-z]+\d+$")
+_CLOUD_RUN_SERVICE_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+_REASONING_ENGINE_ID_RE = re.compile(
+    r"^(?:\d{5,30}|projects/[A-Za-z0-9-]+/locations/[a-z]+-[a-z]+\d+/reasoningEngines/\d{5,30})$"
+)
+_COMPANION_SOURCE_DIR_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+
+VALID_DEPLOY_TARGET_MODES: frozenset[str] = frozenset(
+    {
+        "cloud_run_sandbox_new",
+        "cloud_run_inplace_update",
+        "vertex_agent_engine_inplace_update",
+    }
+)
+VALID_REAPER_POLICIES: frozenset[str] = frozenset(
+    {
+        "ephemeral_sandbox",
+        "protect_inplace",
+    }
+)
+INPLACE_TEARDOWN_MODES: frozenset[str] = frozenset(
+    {
+        "terraform_destroy_workload_only",
+        "protect_inplace_no_destroy",
+    }
+)
 
 
 def load_policy(repo_root: pathlib.Path) -> dict[str, Any]:
@@ -41,6 +73,42 @@ def load_policy(repo_root: pathlib.Path) -> dict[str, Any]:
     if not policy_path.is_file():
         raise FileNotFoundError(f"Arquivo de política ausente: {policy_path}")
     return json.loads(policy_path.read_text(encoding="utf-8"))
+
+
+def _validate_companion_services(raw_companions: Any, errors: list[str]) -> list[dict[str, Any]]:
+    """Validates optional companion Cloud Run MCP service specs."""
+    if raw_companions is None or raw_companions == []:
+        return []
+    if not isinstance(raw_companions, list):
+        errors.append("deploy_target.companion_cloud_run_services deve ser uma lista JSON.")
+        return []
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_companions):
+        if not isinstance(item, dict):
+            errors.append(f"deploy_target.companion_cloud_run_services[{idx}] deve ser um objeto JSON.")
+            continue
+        svc = str(item.get("service") or "").strip()
+        reg = str(item.get("region") or "").strip()
+        sdir = str(item.get("source_dir") or "").strip()
+        if not _CLOUD_RUN_SERVICE_RE.fullmatch(svc):
+            errors.append(f"companion_cloud_run_services[{idx}].service inválido: '{svc}'.")
+            continue
+        if not _REGION_RE.fullmatch(reg):
+            errors.append(f"companion_cloud_run_services[{idx}].region inválida: '{reg}'.")
+            continue
+        if (
+            not sdir
+            or sdir.startswith("/")
+            or ".." in pathlib.PurePosixPath(sdir).parts
+            or not _COMPANION_SOURCE_DIR_RE.fullmatch(sdir)
+        ):
+            errors.append(f"companion_cloud_run_services[{idx}].source_dir inválido: '{sdir}'.")
+            continue
+        entry: dict[str, Any] = {"service": svc, "region": reg, "source_dir": sdir}
+        if item.get("force_deploy") is True:
+            entry["force_deploy"] = True
+        normalized.append(entry)
+    return normalized
 
 
 def validate_manifest(
@@ -84,6 +152,97 @@ def validate_manifest(
             errors.append(
                 f"Documento obrigatório ARCHITECTURE_REVIEW.md ausente ou incompleto para revisão de repo existente em {req_dir}."
             )
+
+    # Target-aware deploy_target validation (backward-compatible default: cloud_run_sandbox_new / ephemeral_sandbox)
+    raw_deploy_target = data.get("deploy_target")
+    allowed_deploy_modes = set(
+        policy.get("allowed_deploy_target_modes", sorted(VALID_DEPLOY_TARGET_MODES))
+    )
+    allowed_reaper_policies = set(
+        policy.get("allowed_reaper_policies", sorted(VALID_REAPER_POLICIES))
+    )
+    deploy_target_mode = "cloud_run_sandbox_new"
+    reaper_policy = "ephemeral_sandbox"
+    code_pr_url = str(data.get("code_pr_url") or "").strip()
+    existing_reasoning_engine_id = ""
+    existing_region = ""
+    existing_cloud_run_service = ""
+    existing_cloud_run_region = ""
+    companion_cloud_run_services: list[dict[str, Any]] = []
+
+    if raw_deploy_target is not None:
+        if not isinstance(raw_deploy_target, dict):
+            errors.append("deploy_target deve ser um objeto JSON válido.")
+        else:
+            deploy_target_mode = str(raw_deploy_target.get("mode") or "cloud_run_sandbox_new").strip()
+            if deploy_target_mode not in allowed_deploy_modes:
+                errors.append(
+                    f"deploy_target.mode inválido '{deploy_target_mode}'. Permitidos: {sorted(allowed_deploy_modes)}."
+                )
+
+            default_rp = "ephemeral_sandbox" if deploy_target_mode == "cloud_run_sandbox_new" else ""
+            reaper_policy = str(raw_deploy_target.get("reaper_policy") or default_rp).strip()
+            if reaper_policy not in allowed_reaper_policies:
+                errors.append(
+                    f"deploy_target.reaper_policy inválido '{reaper_policy}'. Permitidos: {sorted(allowed_reaper_policies)}."
+                )
+
+            dt_pr_url = str(raw_deploy_target.get("code_pr_url") or "").strip()
+            if dt_pr_url:
+                code_pr_url = dt_pr_url
+
+            existing_target = raw_deploy_target.get("existing_target")
+            if existing_target is not None and not isinstance(existing_target, dict):
+                errors.append("deploy_target.existing_target deve ser um objeto JSON.")
+                existing_target = {}
+            existing_target = existing_target or {}
+
+            raw_companions = (
+                raw_deploy_target.get("companion_cloud_run_services")
+                if "companion_cloud_run_services" in raw_deploy_target
+                else existing_target.get("companion_cloud_run_services")
+            )
+            companion_cloud_run_services = _validate_companion_services(raw_companions, errors)
+
+            if deploy_target_mode == "vertex_agent_engine_inplace_update":
+                existing_reasoning_engine_id = str(
+                    existing_target.get("reasoning_engine_id") or ""
+                ).strip()
+                existing_region = str(existing_target.get("region") or "").strip()
+                if not _REASONING_ENGINE_ID_RE.fullmatch(existing_reasoning_engine_id):
+                    errors.append(
+                        f"deploy_target.existing_target.reasoning_engine_id inválido ou ausente ('{existing_reasoning_engine_id}') para vertex_agent_engine_inplace_update."
+                    )
+                if not _REGION_RE.fullmatch(existing_region):
+                    errors.append(
+                        f"deploy_target.existing_target.region inválida ou ausente ('{existing_region}') para vertex_agent_engine_inplace_update."
+                    )
+                if reaper_policy != "protect_inplace":
+                    errors.append(
+                        f"deploy_target.reaper_policy deve ser estritamente 'protect_inplace' para '{deploy_target_mode}' (recebido: '{reaper_policy}')."
+                    )
+            elif deploy_target_mode == "cloud_run_inplace_update":
+                existing_cloud_run_service = str(
+                    existing_target.get("cloud_run_service") or ""
+                ).strip()
+                existing_cloud_run_region = str(
+                    existing_target.get("cloud_run_region") or ""
+                ).strip()
+                if not _CLOUD_RUN_SERVICE_RE.fullmatch(existing_cloud_run_service):
+                    errors.append(
+                        f"deploy_target.existing_target.cloud_run_service inválido ou ausente ('{existing_cloud_run_service}') para cloud_run_inplace_update."
+                    )
+                if not _REGION_RE.fullmatch(existing_cloud_run_region):
+                    errors.append(
+                        f"deploy_target.existing_target.cloud_run_region inválida ou ausente ('{existing_cloud_run_region}') para cloud_run_inplace_update."
+                    )
+                if reaper_policy != "protect_inplace":
+                    errors.append(
+                        f"deploy_target.reaper_policy deve ser estritamente 'protect_inplace' para '{deploy_target_mode}' (recebido: '{reaper_policy}')."
+                    )
+
+    if code_pr_url and (not code_pr_url.startswith("https://github.com/") or any(ch.isspace() for ch in code_pr_url)):
+        errors.append(f"code_pr_url inválido: '{code_pr_url}' (esperado URL https://github.com/...).")
 
     # Budget is OPTIONAL when omitted/0; validated against [min_budget_brl, max_sandbox_budget_brl] when > 0
     raw_budget = data.get("budget_brl")
@@ -170,8 +329,16 @@ def validate_manifest(
             f"provisioner_service_account inválida ('{sa_email}'). Obrigatório usar '{expected_sa}'."
         )
 
-    if str(data.get("teardown_mode", "")).strip() != "terraform_destroy_workload_only":
-        errors.append("teardown_mode deve ser estritamente 'terraform_destroy_workload_only'.")
+    teardown_mode = str(data.get("teardown_mode", "")).strip()
+    if deploy_target_mode in {"vertex_agent_engine_inplace_update", "cloud_run_inplace_update"}:
+        allowed_tm = set(policy.get("allowed_inplace_teardown_modes", sorted(INPLACE_TEARDOWN_MODES)))
+        if teardown_mode not in allowed_tm:
+            errors.append(
+                f"teardown_mode inválido '{teardown_mode}' para '{deploy_target_mode}'. Permitidos: {sorted(allowed_tm)}."
+            )
+    else:
+        if teardown_mode != "terraform_destroy_workload_only":
+            errors.append("teardown_mode deve ser estritamente 'terraform_destroy_workload_only'.")
 
     github_org = str(data.get("github_org", "")).strip()
     if github_org != str(policy.get("allowed_github_org", "gemini-enterprise-sdlc-org")):
@@ -229,6 +396,10 @@ def validate_manifest(
             "provisioner_service_account", "budget_brl", "ttl", "ttl_minutes", "database_type",
             "enable_redis", "observability_sre", "teardown_mode", "sarif_security_verdict",
         ]
+        if raw_deploy_target is not None and "deploy_target" not in seal_fields:
+            errors.append(
+                "VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Bloco 'deploy_target' presente no manifesto mas ausente em 'integrity_seal.canonical_fields'."
+            )
         canonical_payload = json.dumps(
             {k: data.get(k) for k in seal_fields},
             sort_keys=True,
@@ -236,9 +407,10 @@ def validate_manifest(
             ensure_ascii=False,
         )
         computed_canonical_sha = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
-        if computed_canonical_sha != seal.get("canonical_payload_sha256"):
+        sealed_canonical_sha = str(seal.get("canonical_payload_sha256") or "")
+        if computed_canonical_sha != sealed_canonical_sha:
             errors.append(
-                f"VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Parâmetros em approval-manifest.json (sha256={computed_canonical_sha[:12]}) divergem do selo original ({str(seal.get('canonical_payload_sha256'))[:12]})."
+                f"VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Parâmetros em approval-manifest.json (sha256={computed_canonical_sha[:12]}) divergem do selo original ({sealed_canonical_sha[:12]})."
             )
         comp_doc_name = "PRD.md" if request_type == "greenfield_new_project" else "ARCHITECTURE_REVIEW.md"
         comp_doc = req_dir / comp_doc_name
@@ -252,9 +424,10 @@ def validate_manifest(
                 )
         env_hmac_key = os.environ.get("MANIFEST_HMAC_SECRET", "").strip()
         if env_hmac_key:
+            docs_sha_val = str(seal.get("companion_docs_sha256") or "")
             expected_hmac = hmac.new(
                 env_hmac_key.encode("utf-8"),
-                f"{computed_canonical_sha}:{seal.get('companion_docs_sha256', '')}:{expected_sha}".encode("utf-8"),
+                f"{computed_canonical_sha}:{docs_sha_val}:{expected_sha}".encode("utf-8"),
                 hashlib.sha256,
             ).hexdigest()
             if not hmac.compare_digest(expected_hmac, str(seal.get("hmac_sha256_signature", ""))):
@@ -289,9 +462,23 @@ def validate_manifest(
     if mode == "pre-deploy" and (lgtm_approved is False or ttl_mode == "pending_approver"):
         allow_deploy = False
 
+    companion_json = json.dumps(
+        companion_cloud_run_services,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
     return {
         "workload_slug": workload_slug,
         "request_type": request_type,
+        "deploy_target_mode": deploy_target_mode,
+        "reaper_policy": reaper_policy,
+        "code_pr_url": code_pr_url,
+        "existing_reasoning_engine_id": existing_reasoning_engine_id,
+        "existing_region": existing_region,
+        "existing_cloud_run_service": existing_cloud_run_service,
+        "existing_cloud_run_region": existing_cloud_run_region,
+        "companion_cloud_run_services_json": companion_json,
         "github_org": github_org,
         "solution_repo": solution_repo,
         "git_tag": git_tag,
@@ -358,6 +545,7 @@ def main() -> int:
     else:
         print(
             f"[GOVERNANCE GATE PASS] workload={validated['workload_slug']} "
+            f"mode={validated['deploy_target_mode']} reaper={validated['reaper_policy']} "
             f"repo={validated['github_org']}/{validated['solution_repo']}@{validated['git_tag']} "
             f"(sha={validated['expected_commit_sha'][:8]}, db={validated['database_type']}, "
             f"alerts={validated['alert_emails_csv']}) "

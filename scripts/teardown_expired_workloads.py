@@ -112,6 +112,16 @@ SHARED_SINGLETON_STATE_ADDRS: tuple[str, ...] = (
 )
 
 
+def is_protected_inplace_lease(lease: dict[str, object]) -> bool:
+    """Returns True when a lease is marked as a protected in-place workload that MUST NEVER be destroyed."""
+    reaper_policy = str(lease.get("reaper_policy") or "").strip().lower()
+    teardown_mode = str(lease.get("teardown_mode") or "").strip().lower()
+    return (
+        reaper_policy == "protect_inplace"
+        or teardown_mode == "protect_inplace_no_destroy"
+    )
+
+
 def destroy_workload(
     lease_path: pathlib.Path,
     reason: str,
@@ -119,6 +129,16 @@ def destroy_workload(
 ) -> dict[str, str]:
     lease = json.loads(lease_path.read_text(encoding="utf-8"))
     slug = str(lease["workload_slug"])
+    if is_protected_inplace_lease(lease):
+        print(
+            f"[TEARDOWN] PROTECTED IN-PLACE WORKLOAD — skipping teardown for '{slug}' "
+            f"(reaper_policy={lease.get('reaper_policy')}, teardown_mode={lease.get('teardown_mode')})"
+        )
+        return {
+            "workload_slug": slug,
+            "status": "PROTECTED_SKIPPED",
+            "reason": "PROTECTED_INPLACE_WORKLOAD",
+        }
     short_slug = str(lease.get("short_slug") or slug[:24].rstrip("-"))
     project_id = str(lease.get("target_gcp_project", "ernani-demo-argolis"))
     region = str(lease.get("region", "southamerica-east1"))
@@ -317,6 +337,12 @@ def main() -> int:
             continue
         slug = str(data.get("workload_slug", ""))
         if target_slug and slug != target_slug:
+            continue
+        if is_protected_inplace_lease(data):
+            print(
+                f"[TEARDOWN] PROTECTED IN-PLACE WORKLOAD — skipping teardown for '{slug}' "
+                f"(reaper_policy={data.get('reaper_policy')}, teardown_mode={data.get('teardown_mode')})"
+            )
             continue
 
         ttl_mode = str(data.get("ttl_mode", "")).strip().lower()

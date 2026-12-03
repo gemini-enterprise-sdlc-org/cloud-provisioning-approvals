@@ -1,5 +1,5 @@
 {
-  "policy_version": "1.4.0",
+  "policy_version": "1.5.0",
   "allowed_github_org": "gemini-enterprise-sdlc-org",
   "allowed_github_orgs": [
     "gemini-enterprise-sdlc-org"
@@ -60,5 +60,18 @@
   "max_budget_brl": 10000.0,
   "teardown_mode": "terraform_destroy_workload_only",
   "preserve_gcp_project": true,
-  "preserve_git_repository": true
+  "preserve_git_repository": true,
+  "allowed_deploy_target_modes": [
+    "cloud_run_sandbox_new",
+    "cloud_run_inplace_update",
+    "vertex_agent_engine_inplace_update"
+  ],
+  "allowed_reaper_policies": [
+    "ephemeral_sandbox",
+    "protect_inplace"
+  ],
+  "allowed_inplace_teardown_modes": [
+    "terraform_destroy_workload_only",
+    "protect_inplace_no_destroy"
+  ]
 }

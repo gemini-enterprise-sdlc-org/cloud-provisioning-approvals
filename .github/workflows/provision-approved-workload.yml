@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   provision-workload:
-    name: Enforce LGTM+TTL Gate + Shared DB Import + Deploy to ernani-demo-argolis
+    name: Enforce LGTM+TTL Gate + Target-Aware Deploy to ernani-demo-argolis
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -95,7 +95,7 @@ jobs:
               --github-output "$GITHUB_OUTPUT"
           fi
 
-      - name: Resolve & Enforce Governance Policy, Approver TTL/Budget, Alerts & Tag Lock
+      - name: Resolve & Enforce Governance Policy, Target Mode, Approver TTL/Budget, Alerts & Tag Lock
         id: policy
         env:
           INPUT_SLUG: ${{ github.event.inputs.workload_slug }}
@@ -148,13 +148,13 @@ jobs:
             --lgtm-approved "${{ steps.lgtm.outputs.lgtm_approved }}"
 
       - name: Set up Terraform
-        if: steps.policy.outputs.allow_deploy == 'true'
+        if: steps.policy.outputs.allow_deploy == 'true' && (steps.policy.outputs.deploy_target_mode == '' || steps.policy.outputs.deploy_target_mode == 'cloud_run_sandbox_new')
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.9.8"
           terraform_wrapper: false
 
-      - name: Reconcile Shared DB/Redis, Build Images, Apply Terraform & Schedule TTL
+      - name: Execute Target-Aware Provisioning / In-Place Redeploy & Record Active Lease
         id: deploy
         if: steps.policy.outputs.allow_deploy == 'true'
         env:
@@ -177,6 +177,14 @@ jobs:
           ALERT_EMAILS_CSV: ${{ steps.policy.outputs.alert_emails_csv }}
           SLO_AVAILABILITY_GOAL: ${{ steps.policy.outputs.slo_availability_goal }}
           SLO_LATENCY_P95_MS: ${{ steps.policy.outputs.slo_latency_p95_ms }}
+          DEPLOY_TARGET_MODE: ${{ steps.policy.outputs.deploy_target_mode }}
+          REAPER_POLICY: ${{ steps.policy.outputs.reaper_policy }}
+          CODE_PR_URL: ${{ steps.policy.outputs.code_pr_url }}
+          EXISTING_REASONING_ENGINE_ID: ${{ steps.policy.outputs.existing_reasoning_engine_id }}
+          EXISTING_REGION: ${{ steps.policy.outputs.existing_region }}
+          EXISTING_CLOUD_RUN_SERVICE: ${{ steps.policy.outputs.existing_cloud_run_service }}
+          EXISTING_CLOUD_RUN_REGION: ${{ steps.policy.outputs.existing_cloud_run_region }}
+          COMPANION_CLOUD_RUN_SERVICES_JSON: ${{ steps.policy.outputs.companion_cloud_run_services_json }}
         run: |
           chmod +x scripts/provision_workload.sh
           ./scripts/provision_workload.sh
@@ -195,7 +203,7 @@ jobs:
           git config user.email "114523+ernani@users.noreply.github.com"
           git add "active-leases/${{ steps.policy.outputs.workload_slug }}.json"
           if ! git diff --cached --quiet; then
-            git commit -m "chore(lease): activate ${{ steps.policy.outputs.workload_slug }}@${{ steps.policy.outputs.git_tag }} (db=${{ steps.policy.outputs.database_type }}, budget=R$ ${{ steps.policy.outputs.budget_brl }}, ttl=${{ steps.policy.outputs.ttl }}, approver=${{ steps.lgtm.outputs.approver }}) [skip ci]"
+            git commit -m "chore(lease): activate ${{ steps.policy.outputs.workload_slug }}@${{ steps.policy.outputs.git_tag }} (mode=${{ steps.policy.outputs.deploy_target_mode }}, reaper=${{ steps.policy.outputs.reaper_policy }}, db=${{ steps.policy.outputs.database_type }}, budget=R$ ${{ steps.policy.outputs.budget_brl }}, ttl=${{ steps.policy.outputs.ttl }}, approver=${{ steps.lgtm.outputs.approver }}) [skip ci]"
             git pull --rebase "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" main
             git push "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           fi
@@ -207,13 +215,27 @@ jobs:
             echo "## Provisionamento Aprovado Concluído em \`ernani-demo-argolis\`"
             echo ""
             echo "- **Workload**: \`${{ steps.policy.outputs.workload_slug }}\`"
-            echo "- **Aprovador Humano (`LGTM`)**: \`@${{ steps.lgtm.outputs.approver }}\`"
+            echo "- **Modo de Deploy**: \`${{ steps.policy.outputs.deploy_target_mode }}\`"
+            echo "- **Política de Reaper**: \`${{ steps.policy.outputs.reaper_policy }}\`"
+            if [[ -n "${{ steps.policy.outputs.code_pr_url }}" ]]; then
+              echo "- **PR de Código**: ${{ steps.policy.outputs.code_pr_url }}"
+            fi
+            echo "- **Aprovador Humano (\`LGTM\`)**: \`@${{ steps.lgtm.outputs.approver }}\`"
             echo "- **Repositório & Tag**: \`${{ steps.policy.outputs.github_org }}/${{ steps.policy.outputs.solution_repo }}@${{ steps.policy.outputs.git_tag }}\` (\`${{ steps.policy.outputs.expected_commit_sha }}\`)"
             echo "- **Diff vs \`main\`**: [${{ steps.deploy.outputs.ahead_main }} ahead / ${{ steps.deploy.outputs.behind_main }} behind \`main\`](${{ steps.deploy.outputs.compare_url }})"
-            echo "- **Servidor Singleton Compartilhado (\`${{ steps.policy.outputs.database_type }}\`)**: \`${{ steps.deploy.outputs.shared_sql_instance || 'stateless' }}\`"
+            if [[ "${{ steps.policy.outputs.deploy_target_mode }}" == "vertex_agent_engine_inplace_update" ]]; then
+              echo "- **Vertex AI Agent Engine (In-Place)**: \`${{ steps.deploy.outputs.reasoning_engine_id || steps.policy.outputs.existing_reasoning_engine_id }}\` (\`${{ steps.policy.outputs.existing_region }}\`)"
+              echo "- **Companion Cloud Run MCPs Redeployados**: \`${{ steps.deploy.outputs.deployed_companions || 'none' }}\`"
+            elif [[ "${{ steps.policy.outputs.deploy_target_mode }}" == "cloud_run_inplace_update" ]]; then
+              echo "- **Cloud Run Service (In-Place)**: \`${{ steps.policy.outputs.existing_cloud_run_service }}\` (\`${{ steps.policy.outputs.existing_cloud_run_region }}\`)"
+              echo "- **Imagem Implantada**: \`${{ steps.deploy.outputs.deployed_image }}\`"
+              echo "- **URL do Serviço**: ${{ steps.deploy.outputs.web_url }}"
+            else
+              echo "- **Servidor Singleton Compartilhado (\`${{ steps.policy.outputs.database_type }}\`)**: \`${{ steps.deploy.outputs.shared_sql_instance || 'stateless' }}\`"
+              echo "- **URL Frontend (HTTPS)**: ${{ steps.deploy.outputs.web_url }}"
+              echo "- **URL API (HTTPS)**: ${{ steps.deploy.outputs.api_url }}"
+            fi
             echo "- **Custo Estimado (Diário / Mensal)**: **R$ ${{ steps.policy.outputs.estimated_daily_cost_brl }}/dia** (~R$ ${{ steps.policy.outputs.estimated_monthly_cost_brl }}/mês)"
             echo "- **Teto de Custo (\`budget_brl\`)**: **R$ ${{ steps.policy.outputs.budget_brl }}** (0.00 = sem teto fixado)"
             echo "- **Tempo de Vida (\`ttl\`)**: **\`${{ steps.policy.outputs.ttl }}\`** (modo: \`${{ steps.policy.outputs.ttl_mode }}\`, expira em: \`${{ steps.deploy.outputs.expires_at_utc || 'indefinido' }}\`)"
-            echo "- **URL Frontend (HTTPS)**: ${{ steps.deploy.outputs.web_url }}"
-            echo "- **URL API (HTTPS)**: ${{ steps.deploy.outputs.api_url }}"
           } >> "$GITHUB_STEP_SUMMARY"

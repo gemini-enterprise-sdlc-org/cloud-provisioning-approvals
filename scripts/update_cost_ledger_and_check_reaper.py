@@ -27,6 +27,16 @@ if str(SCRIPT_DIR) not in sys.path:
 from finops_cost_ledger import accrue_pro_rata_slice  # noqa: E402
 
 
+def is_protected_inplace_lease(lease: dict[str, Any]) -> bool:
+    """Returns True when a lease is marked as a protected in-place workload that MUST NEVER be torn down."""
+    reaper_policy = str(lease.get("reaper_policy") or "").strip().lower()
+    teardown_mode = str(lease.get("teardown_mode") or "").strip().lower()
+    return (
+        reaper_policy == "protect_inplace"
+        or teardown_mode == "protect_inplace_no_destroy"
+    )
+
+
 def run_cost_accrual_and_check(
     repo_root: pathlib.Path,
     *,
@@ -100,6 +110,12 @@ def run_cost_accrual_and_check(
             slug = str(lease.get("workload_slug") or "")
             if target_slug and slug != target_slug:
                 continue
+            if is_protected_inplace_lease(lease):
+                print(
+                    f"[REAPER-CHECK] PROTECTED IN-PLACE WORKLOAD — skipping teardown for '{slug}' "
+                    f"(reaper_policy={lease.get('reaper_policy')}, teardown_mode={lease.get('teardown_mode')})"
+                )
+                continue
             ttl_mode = str(lease.get("ttl_mode") or "").strip().lower()
             ttl_str = str(lease.get("ttl") or "").strip().lower()
             is_indefinite = ttl_mode == "indefinite" or ttl_str in {"indefinido", "indefinite", "none", "sem-ttl"}
@@ -118,7 +134,14 @@ def run_cost_accrual_and_check(
         "needs_teardown": needs_teardown,
         "due_slugs": due_slugs,
         "active_count": len(active_leases),
-        "budget_exceeded_slugs": accrual.get("budget_exceeded_slugs", []),
+        "budget_exceeded_slugs": [
+            s
+            for s in accrual.get("budget_exceeded_slugs", [])
+            if not any(
+                str(l.get("workload_slug") or "") == s and is_protected_inplace_lease(l)
+                for l in active_leases
+            )
+        ],
         "portfolio_daily_brl": accrual.get("ledger", {}).get("portfolio_daily_brl", 0.0),
         "portfolio_monthly_brl": accrual.get("ledger", {}).get("portfolio_monthly_brl", 0.0),
         "ledger_file": str(ledger_path.relative_to(repo_root)),

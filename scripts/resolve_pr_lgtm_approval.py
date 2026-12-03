@@ -178,14 +178,26 @@ def main() -> int:
     est_daily = 0.0
     est_monthly = 0.0
     slug = ""
+    deploy_target_mode = "cloud_run_sandbox_new"
+    reaper_policy = "ephemeral_sandbox"
+    code_pr_url = ""
     if args.manifest and pathlib.Path(args.manifest).is_file():
         mdata = json.loads(pathlib.Path(args.manifest).read_text(encoding="utf-8"))
         slug = str(mdata.get("workload_slug") or "")
         est_daily = float(mdata.get("estimated_daily_cost_brl") or 0.0)
         est_monthly = float(mdata.get("estimated_monthly_cost_brl") or 0.0)
+        dt = mdata.get("deploy_target") if isinstance(mdata.get("deploy_target"), dict) else {}
+        deploy_target_mode = str(dt.get("mode") or "cloud_run_sandbox_new")
+        reaper_policy = str(dt.get("reaper_policy") or ("ephemeral_sandbox" if deploy_target_mode == "cloud_run_sandbox_new" else "protect_inplace"))
+        code_pr_url = str(dt.get("code_pr_url") or mdata.get("code_pr_url") or "").strip()
 
     if args.post_comment and pr_number > 0 and args.repo:
-        cost_line = (
+        target_line = (
+            f"- **Modo de Deploy**: `{deploy_target_mode}` (`reaper_policy={reaper_policy}`)"
+            + (f" | **PR de Código**: {code_pr_url}" if code_pr_url else "")
+            + "\n"
+        )
+        cost_line = target_line + (
             f"- **Custo estimado (`{slug}`)**: **R$ {est_daily:.2f}/dia** (~**R$ {est_monthly:.2f}/mês**, inclui rateio compartilhado)\n"
             if est_daily > 0
             else ""

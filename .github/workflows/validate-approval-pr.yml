@@ -94,15 +94,29 @@ jobs:
             --github-output "${LGTM_OUT}"
           LGTM_RC=$?
           set -e
-          # shellcheck disable=SC1090
-          source "${LGTM_OUT}"
+
+          # Parse LGTM key=value pairs safely without bash `source`
+          resolved_ttl=""
+          resolved_budget_override_brl=""
+          resolved_budget_explicit_none="false"
+          lgtm_approved="false"
+          approver=""
+          while IFS='=' read -r _k _v; do
+            case "${_k}" in
+              resolved_ttl) resolved_ttl="${_v}" ;;
+              resolved_budget_override_brl) resolved_budget_override_brl="${_v}" ;;
+              resolved_budget_explicit_none) resolved_budget_explicit_none="${_v}" ;;
+              lgtm_approved) lgtm_approved="${_v}" ;;
+              approver) approver="${_v}" ;;
+            esac
+          done < "${LGTM_OUT}"
           rm -fv "${LGTM_OUT}"
 
           {
-            echo "## Validação Determinística de Governança (FinOps, LGTM + TTL & Selo Anti-Drift)"
+            echo "## Validação Determinística de Governança (Target-Aware, FinOps, LGTM + TTL & Selo Anti-Drift)"
             echo ""
-            echo "| Workload | Repositório & Tag | SHA Pinado | Custo Estimado (Dia/Mês) | Teto (\`budget_brl\`) | TTL Resolvido | LGTM + TTL |"
-            echo "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |"
+            echo "| Workload | Modo / Reaper | Repositório & Tag | PR de Código | SHA Pinado | Custo Estimado (Dia/Mês) | Teto (\`budget_brl\`) | TTL Resolvido | LGTM + TTL |"
+            echo "| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           for MANIFEST in ${CHANGED}; do
@@ -113,17 +127,41 @@ jobs:
             python3 scripts/enforce_provisioning_policy.py \
               --mode validate-pr \
               --manifest "${MANIFEST}" \
-              --approver-ttl "${resolved_ttl:-}" \
-              --approver-budget "${resolved_budget_override_brl:-}" \
-              --approver-budget-none "${resolved_budget_explicit_none:-false}" \
-              --lgtm-approved "${lgtm_approved:-false}" \
+              --approver-ttl "${resolved_ttl}" \
+              --approver-budget "${resolved_budget_override_brl}" \
+              --approver-budget-none "${resolved_budget_explicit_none}" \
+              --lgtm-approved "${lgtm_approved}" \
               --github-output "${TMP_OUT}"
-            # shellcheck disable=SC1090
-            source "${TMP_OUT}"
+
+            python3 - "${TMP_OUT}" "${lgtm_approved}" "${approver}" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import pathlib, sys
+          kv = {}
+          for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+              if "=" in line:
+                  k, v = line.split("=", 1)
+                  kv[k.strip()] = v.strip()
+          lgtm_ok = sys.argv[2] == "true"
+          approver = sys.argv[3]
+          budget_val = kv.get("budget_brl", "0.00")
+          budget_lbl = "Opcional" if budget_val == "0.00" else f"R$ {budget_val}"
+          gate_lbl = f"PASS (@{approver})" if lgtm_ok else "AGUARDANDO LGTM + TTL"
+          pr_url = kv.get("code_pr_url", "")
+          pr_cell = f"[PR]({pr_url})" if pr_url else "-"
+          mode = kv.get("deploy_target_mode", "cloud_run_sandbox_new")
+          reaper = kv.get("reaper_policy", "ephemeral_sandbox")
+          print(
+              f"| `{kv.get('workload_slug', '')}` "
+              f"| `{mode}` / `{reaper}` "
+              f"| `{kv.get('github_org', '')}/{kv.get('solution_repo', '')}@{kv.get('git_tag', '')}` "
+              f"| {pr_cell} "
+              f"| `{kv.get('expected_commit_sha', '')[:8]}` "
+              f"| **R$ {kv.get('estimated_daily_cost_brl', '0.00')}/d** (R$ {kv.get('estimated_monthly_cost_brl', '0.00')}/m) "
+              f"| {budget_lbl} "
+              f"| `{kv.get('ttl', '')}` ({kv.get('ttl_mode', '')}) "
+              f"| **{gate_lbl}** |"
+          )
+          PY
             rm -fv "${TMP_OUT}"
-            BUDGET_LBL=$([[ "${budget_brl}" == "0.00" ]] && echo "Opcional" || echo "R$ ${budget_brl}")
-            GATE_LBL=$([[ "${lgtm_approved}" == "true" ]] && echo "PASS (@${approver})" || echo "AGUARDANDO LGTM + TTL")
-            echo "| \`${workload_slug}\` | \`${github_org}/${solution_repo}@${git_tag}\` | \`${expected_commit_sha:0:8}\` | **R$ ${estimated_daily_cost_brl}/d** (R$ ${estimated_monthly_cost_brl}/m) | ${BUDGET_LBL} | \`${ttl}\` (${ttl_mode}) | **${GATE_LBL}** |" >> "$GITHUB_STEP_SUMMARY"
           done
 
           if [[ "${LGTM_RC}" -ne 0 ]]; then
