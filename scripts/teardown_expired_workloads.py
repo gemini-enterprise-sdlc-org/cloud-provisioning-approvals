@@ -275,17 +275,11 @@ def destroy_workload(
             capture_output=True,
         )
 
-    artifacts_bucket = str(lease.get("artifacts_bucket") or DEFAULT_ARTIFACTS_BUCKET).strip()
-    artifacts_cleaned = cleanup_canvas_and_staging_artifacts(
-        slug=slug,
-        project_id=project_id,
-        artifacts_bucket=artifacts_bucket,
-    )
-
+    # GCS temporary UI staging assets are governed by their own 30-day sliding inactivity lease
+    # and GE deleted-session (HTTP 404) sweeper (`sweep_gcs_staging_leases.py`), so active Gemini
+    # Enterprise conversations keep their preview/code intact even if a cloud deployment lease ends.
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     lease["status"] = "DECOMMISSIONED"
-    if artifacts_cleaned:
-        lease["artifacts_cleaned"] = artifacts_cleaned
     lease["decommissioned_at_utc"] = now_utc
     lease["decommissioned_reason"] = reason
     lease_path.write_text(json.dumps(lease, indent=2) + "\n", encoding="utf-8")
@@ -325,18 +319,25 @@ def main() -> int:
         if target_slug and slug != target_slug:
             continue
 
+        ttl_mode = str(data.get("ttl_mode", "")).strip().lower()
+        ttl_str = str(data.get("ttl", "")).strip().lower()
+        is_indefinite = ttl_mode == "indefinite" or ttl_str in {"indefinido", "indefinite", "none", "sem-ttl"}
         expires_epoch = int(data.get("expires_at_epoch", 0))
-        simulated_spend = float(data.get("simulated_spend_brl", 0.0) or 0.0)
+        accrued_spend = float(
+            data.get("accrued_cost_brl")
+            if data.get("accrued_cost_brl") is not None
+            else (data.get("simulated_spend_brl", 0.0) or 0.0)
+        )
         budget_brl = float(data.get("budget_brl", 0.0) or 0.0)
 
         should_destroy = False
         effective_reason = args.reason
         if force_now and target_slug == slug:
             should_destroy = True
-        elif budget_brl > 0 and simulated_spend >= budget_brl:
+        elif budget_brl > 0 and accrued_spend >= budget_brl:
             should_destroy = True
-            effective_reason = f"BUDGET_HARD_CAP_REACHED ({simulated_spend:.2f}/{budget_brl:.2f} BRL)"
-        elif expires_epoch > 0 and now_epoch >= expires_epoch:
+            effective_reason = f"BUDGET_HARD_CAP_REACHED ({accrued_spend:.2f}/{budget_brl:.2f} BRL)"
+        elif (not is_indefinite) and expires_epoch > 0 and now_epoch >= expires_epoch:
             should_destroy = True
             requested_by = str(data.get("decommission_requested_by", "")).strip()
             if requested_by:

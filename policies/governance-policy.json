@@ -1,5 +1,5 @@
 {
-  "policy_version": "1.2.1",
+  "policy_version": "1.4.0",
   "allowed_github_org": "gemini-enterprise-sdlc-org",
   "allowed_github_orgs": [
     "gemini-enterprise-sdlc-org"
@@ -45,6 +45,11 @@
   },
   "singleton_redis_engine": "sdlc-shared-redis",
   "require_alert_emails": true,
+  "budget_optional_on_pr_open": true,
+  "ttl_optional_on_pr_open": true,
+  "require_approver_lgtm_and_ttl_on_merge": true,
+  "allow_indefinite_ttl_on_approver_lgtm": true,
+  "staging_gcs_max_inactivity_days": 30,
   "default_demo_ttl": "1h",
   "default_sandbox_ttl": "15d",
   "min_ttl_minutes": 5,

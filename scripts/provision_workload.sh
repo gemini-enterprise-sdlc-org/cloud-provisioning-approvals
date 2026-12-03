@@ -19,9 +19,14 @@ set -euo pipefail
 : "${GIT_TAG:?ERRO FATAL: GIT_TAG (GCP_DEPLOYED_VERSION) obrigatorio}"
 : "${EXPECTED_COMMIT_SHA:?ERRO FATAL: EXPECTED_COMMIT_SHA obrigatorio}"
 : "${TARGET_GCP_PROJECT:?ERRO FATAL: TARGET_GCP_PROJECT obrigatorio}"
-: "${BUDGET_BRL:?ERRO FATAL: BUDGET_BRL obrigatorio}"
+: "${BUDGET_BRL:=0.00}"
 : "${TTL_LABEL:?ERRO FATAL: TTL_LABEL obrigatorio}"
-: "${TTL_MINUTES:?ERRO FATAL: TTL_MINUTES obrigatorio}"
+: "${TTL_MODE:=finite}"
+: "${TTL_MINUTES:=0}"
+: "${APPROVED_BY:=}"
+: "${ESTIMATED_DAILY_COST_BRL:=0.00}"
+: "${ESTIMATED_MONTHLY_COST_BRL:=0.00}"
+: "${HAS_SEPARATE_BFF:=false}"
 : "${DATABASE_TYPE:?ERRO FATAL: DATABASE_TYPE obrigatorio}"
 : "${ENABLE_REDIS:?ERRO FATAL: ENABLE_REDIS obrigatorio}"
 : "${ALERT_EMAILS_CSV:?ERRO FATAL: ALERT_EMAILS_CSV obrigatorio}"
@@ -54,7 +59,10 @@ export MANIFEST_HMAC_SECRET="${GH_PAT}"
 if [[ -f "${APPROVALS_ROOT}/requests/${WORKLOAD_SLUG}/approval-manifest.json" ]]; then
   python3 "${APPROVALS_ROOT}/scripts/enforce_provisioning_policy.py" \
     --mode pre-deploy \
-    --manifest "${APPROVALS_ROOT}/requests/${WORKLOAD_SLUG}/approval-manifest.json"
+    --manifest "${APPROVALS_ROOT}/requests/${WORKLOAD_SLUG}/approval-manifest.json" \
+    --approver-ttl "${TTL_LABEL}" \
+    --approver-budget "${BUDGET_BRL}" \
+    --lgtm-approved true
 fi
 
 SRC_DIR="$(mktemp -d /tmp/solution-src-XXXXXX)"
@@ -343,10 +351,17 @@ else
   echo "::error::[SSL] Certificado/rotas HTTPS não validados em ${SSL_WAIT_MAX_MINUTES} min (certificado ${CERT_NAME}: ${LAST_CERT_STATE:-UNKNOWN}). Por segurança o TTL começa agora e a aplicação será removida ao final do prazo."
 fi
 
-echo "=== [8/8] Recording Active Lease & Exact TTL Timer (${TTL_LABEL}, iniciado após a validação HTTPS) ==="
+echo "=== [8/8] Recording Active Lease & Exact TTL Timer (${TTL_LABEL} / mode=${TTL_MODE}) ==="
 mkdir -p "${APPROVALS_ROOT}/active-leases"
-EXPIRES_AT_EPOCH="$((TTL_START_EPOCH + TTL_MINUTES * 60))"
-EXPIRES_AT_UTC="$(date -u -d "@${EXPIRES_AT_EPOCH}" +"%Y-%m-%dT%H:%M:%SZ")"
+IS_INDEFINITE="false"
+if [[ "${TTL_MODE}" == "indefinite" || "${TTL_MINUTES}" == "0" ]]; then
+  IS_INDEFINITE="true"
+  EXPIRES_AT_EPOCH=0
+  EXPIRES_AT_UTC=""
+else
+  EXPIRES_AT_EPOCH="$((TTL_START_EPOCH + TTL_MINUTES * 60))"
+  EXPIRES_AT_UTC="$(date -u -d "@${EXPIRES_AT_EPOCH}" +"%Y-%m-%dT%H:%M:%SZ")"
+fi
 cat <<EOF > "${APPROVALS_ROOT}/active-leases/${WORKLOAD_SLUG}.json"
 {
   "workload_slug": "${WORKLOAD_SLUG}",
@@ -367,11 +382,20 @@ cat <<EOF > "${APPROVALS_ROOT}/active-leases/${WORKLOAD_SLUG}.json"
   "shared_sql_instance": "${SHARED_SQL}",
   "shared_redis_instance": "${SHARED_REDIS}",
   "enable_redis": $([[ "${ENABLE_REDIS,,}" == "true" ]] && echo true || echo false),
+  "has_separate_bff": $([[ "${HAS_SEPARATE_BFF,,}" == "true" ]] && echo true || echo false),
   "alert_emails": "${ALERT_EMAILS_CSV}",
   "monitoring_dashboard_url": "${DASHBOARD_URL}",
-  "budget_brl": ${BUDGET_BRL},
+  "approved_by": "${APPROVED_BY}",
+  "budget_brl": ${BUDGET_BRL:-0.00},
+  "accrued_cost_brl": 0.0,
+  "simulated_spend_brl": 0.0,
+  "estimated_daily_cost_brl": ${ESTIMATED_DAILY_COST_BRL:-0.00},
+  "estimated_monthly_cost_brl": ${ESTIMATED_MONTHLY_COST_BRL:-0.00},
+  "last_cost_accrual_epoch": ${DEPLOYED_EPOCH},
+  "deployed_at_epoch": ${DEPLOYED_EPOCH},
   "ttl": "${TTL_LABEL}",
-  "ttl_minutes": ${TTL_MINUTES},
+  "ttl_mode": "${TTL_MODE}",
+  "ttl_minutes": ${TTL_MINUTES:-0},
   "deployed_at_utc": "${DEPLOYED_AT_UTC}",
   "https_verified": ${HTTPS_VERIFIED},
   "https_verified_at_utc": "${HTTPS_VERIFIED_AT_UTC}",
@@ -387,28 +411,32 @@ cat <<EOF > "${APPROVALS_ROOT}/active-leases/${WORKLOAD_SLUG}.json"
 }
 EOF
 
-CRON_EXPR="$(python3 - "${EXPIRES_AT_EPOCH}" <<'PY'
+SCHED_JOB="ttl-exp-${WORKLOAD_SLUG}"
+gcloud scheduler jobs delete "${SCHED_JOB}" --location="${REGION}" --project="${TARGET_GCP_PROJECT}" --quiet >/dev/null 2>&1 || true
+if [[ "${IS_INDEFINITE}" != "true" && "${EXPIRES_AT_EPOCH}" -gt 0 ]]; then
+  CRON_EXPR="$(python3 - "${EXPIRES_AT_EPOCH}" <<'PY'
 import datetime, sys
 dt = datetime.datetime.fromtimestamp(int(sys.argv[1]) + 60, tz=datetime.timezone.utc)
 print(f"{dt.minute} {dt.hour} {dt.day} {dt.month} *")
 PY
 )"
-SCHED_JOB="ttl-exp-${WORKLOAD_SLUG}"
-TRIGGER_URI="https://api.github.com/repos/${GITHUB_ORG}/cloud-provisioning-approvals/contents/teardown-triggers/${WORKLOAD_SLUG}-${EXPIRES_AT_EPOCH}.json"
-TRIGGER_CONTENT_B64="$(printf '{"workload_slug":"%s","expires_at_utc":"%s","ttl":"%s"}\n' "${WORKLOAD_SLUG}" "${EXPIRES_AT_UTC}" "${TTL_LABEL}" | base64 -w 0)"
-TRIGGER_BODY="$(printf '{"message":"chore(ttl-trigger): auto-expire %s after %s","branch":"main","content":"%s"}' "${WORKLOAD_SLUG}" "${TTL_LABEL}" "${TRIGGER_CONTENT_B64}")"
+  TRIGGER_URI="https://api.github.com/repos/${GITHUB_ORG}/cloud-provisioning-approvals/contents/teardown-triggers/${WORKLOAD_SLUG}-${EXPIRES_AT_EPOCH}.json"
+  TRIGGER_CONTENT_B64="$(printf '{"workload_slug":"%s","expires_at_utc":"%s","ttl":"%s"}\n' "${WORKLOAD_SLUG}" "${EXPIRES_AT_UTC}" "${TTL_LABEL}" | base64 -w 0)"
+  TRIGGER_BODY="$(printf '{"message":"chore(ttl-trigger): auto-expire %s after %s","branch":"main","content":"%s"}' "${WORKLOAD_SLUG}" "${TTL_LABEL}" "${TRIGGER_CONTENT_B64}")"
 
-gcloud scheduler jobs delete "${SCHED_JOB}" --location="${REGION}" --project="${TARGET_GCP_PROJECT}" --quiet >/dev/null 2>&1 || true
-gcloud scheduler jobs create http "${SCHED_JOB}" \
-  --location="${REGION}" \
-  --project="${TARGET_GCP_PROJECT}" \
-  --schedule="${CRON_EXPR}" \
-  --time-zone="Etc/UTC" \
-  --uri="${TRIGGER_URI}" \
-  --http-method=PUT \
-  --headers="Authorization=Bearer ${GH_PAT},Accept=application/vnd.github+json,Content-Type=application/json,X-GitHub-Api-Version=2022-11-28,User-Agent=sdlc-ttl-scheduler" \
-  --message-body="${TRIGGER_BODY}" \
-  --quiet || echo "Aviso: Cloud Scheduler secundario nao criado; o cron do GitHub Actions cobrira o TTL."
+  gcloud scheduler jobs create http "${SCHED_JOB}" \
+    --location="${REGION}" \
+    --project="${TARGET_GCP_PROJECT}" \
+    --schedule="${CRON_EXPR}" \
+    --time-zone="Etc/UTC" \
+    --uri="${TRIGGER_URI}" \
+    --http-method=PUT \
+    --headers="Authorization=Bearer ${GH_PAT},Accept=application/vnd.github+json,Content-Type=application/json,X-GitHub-Api-Version=2022-11-28,User-Agent=sdlc-ttl-scheduler" \
+    --message-body="${TRIGGER_BODY}" \
+    --quiet || echo "Aviso: Cloud Scheduler secundario nao criado; o cron do GitHub Actions cobrira o TTL."
+else
+  echo "[TTL] Modo indefinido aprovado por '${APPROVED_BY}': sem agendamento de expiração automática por TTL (custo monitorado pelo ledger FinOps)."
+fi
 
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {

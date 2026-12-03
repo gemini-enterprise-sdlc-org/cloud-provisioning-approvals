@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Deterministic FinOps, Shared Singleton DB, SRE Alerting & Tag Lock Gatekeeper.
+"""Deterministic FinOps, Shared Singleton DB, SRE Alerting, LGTM+TTL & Tag Lock Gatekeeper.
 
 Enforces:
-  1. Mandatory `budget_brl` (> 0) and `ttl` (e.g. '1h' demo / '15d' sandbox).
-  2. Mandatory `observability_sre.alert_emails` (>= 1 valid recipient e-mail for Cloud Monitoring alerts).
-  3. Valid singleton `database_type` ('postgresql', 'mysql', 'sqlserver', or 'none').
-  4. Dual-pinning on `GCP_DEPLOYED_VERSION` tag + immutable `expected_commit_sha` (anti-TOCTOU).
-  5. Required `PRD.md` (greenfield) or `ARCHITECTURE_REVIEW.md` (brownfield) + `APPROVAL_REQUEST.md`.
+  1. Optional requester `budget_brl` (validated when > 0; may be overridden or cleared by approver `LGTM budget=...`).
+  2. Optional requester `ttl` at PR opening (`pending_approver`, finite `5m..90d`, or `indefinido`).
+     At `pre-deploy`, requires an explicit resolved TTL (finite OR `indefinido`) from the human approver!
+  3. Mandatory `observability_sre.alert_emails` (>= 1 valid recipient e-mail for Cloud Monitoring alerts).
+  4. Valid singleton `database_type` ('postgresql', 'mysql', 'sqlserver', or 'none').
+  5. Dual-pinning on `GCP_DEPLOYED_VERSION` tag + immutable `expected_commit_sha` (anti-TOCTOU) + Anti-Drift HMAC seal.
+  6. Required `PRD.md` (greenfield) or `ARCHITECTURE_REVIEW.md` (brownfield) + `APPROVAL_REQUEST.md`.
 """
 
 from __future__ import annotations
@@ -22,29 +24,16 @@ import re
 import sys
 from typing import Any
 
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from finops_cost_ledger import normalize_ttl_value  # noqa: E402
+
 _SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,40}[a-z0-9]$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{2,80}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
-_TTL_RE = re.compile(
-    r"^\s*(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\s*$",
-    re.IGNORECASE,
-)
-
-
-def parse_ttl_to_minutes(raw_ttl: str) -> int:
-    match = _TTL_RE.fullmatch(str(raw_ttl or ""))
-    if not match:
-        raise ValueError(
-            f"Formato de TTL inválido '{raw_ttl}'. Use minutos ('30m'), horas ('1h') ou dias ('15d')."
-        )
-    amount = int(match.group(1))
-    unit = match.group(2).lower()
-    if unit.startswith("m"):
-        return amount
-    if unit.startswith("h"):
-        return amount * 60
-    return amount * 1440
 
 
 def load_policy(repo_root: pathlib.Path) -> dict[str, Any]:
@@ -54,7 +43,16 @@ def load_policy(repo_root: pathlib.Path) -> dict[str, Any]:
     return json.loads(policy_path.read_text(encoding="utf-8"))
 
 
-def validate_manifest(manifest_path: pathlib.Path, policy: dict[str, Any]) -> dict[str, Any]:
+def validate_manifest(
+    manifest_path: pathlib.Path,
+    policy: dict[str, Any],
+    *,
+    mode: str = "validate-pr",
+    approver_ttl_override: str = "",
+    approver_budget_override: str = "",
+    approver_budget_explicit_none: bool = False,
+    lgtm_approved: bool | None = None,
+) -> dict[str, Any]:
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Manifesto de aprovação não encontrado: {manifest_path}")
 
@@ -87,58 +85,74 @@ def validate_manifest(manifest_path: pathlib.Path, policy: dict[str, Any]) -> di
                 f"Documento obrigatório ARCHITECTURE_REVIEW.md ausente ou incompleto para revisão de repo existente em {req_dir}."
             )
 
+    # Budget is OPTIONAL when omitted/0; validated against [min_budget_brl, max_sandbox_budget_brl] when > 0
     raw_budget = data.get("budget_brl")
     budget_brl = 0.0
-    if raw_budget is None or str(raw_budget).strip() == "":
-        errors.append("Argumento obrigatório 'budget_brl' ausente no manifesto de aprovação.")
-    else:
+    if raw_budget is not None and str(raw_budget).strip() != "":
         try:
             budget_brl = float(raw_budget)
-            min_b = float(policy.get("min_budget_brl", 1.0))
-            max_b = float(policy.get("max_sandbox_budget_brl", 5000.0))
-            if budget_brl < min_b or budget_brl > max_b:
+            min_b = float(policy.get("min_budget_brl", 10.0))
+            max_b = float(policy.get("max_sandbox_budget_brl", 10000.0))
+            if budget_brl < 0:
+                errors.append(f"budget_brl não pode ser negativo ({budget_brl:.2f}).")
+            elif budget_brl > 0 and (budget_brl < min_b or budget_brl > max_b):
                 errors.append(
                     f"budget_brl ({budget_brl:.2f}) fora da faixa permitida [{min_b:.2f}, {max_b:.2f}] BRL."
                 )
         except (TypeError, ValueError):
             errors.append(f"budget_brl inválido: '{raw_budget}'.")
 
-    raw_ttl = str(data.get("ttl", "")).strip()
-    ttl_minutes = 0
-    if not raw_ttl:
-        errors.append("Argumento obrigatório 'ttl' (ex.: '1h' ou '15d') ausente no manifesto de aprovação.")
-    else:
+    # Apply approver budget override if supplied via LGTM comment
+    if approver_budget_explicit_none:
+        budget_brl = 0.0
+    elif approver_budget_override.strip():
         try:
-            ttl_minutes = parse_ttl_to_minutes(raw_ttl)
-            min_ttl = int(policy.get("min_ttl_minutes", 5))
-            max_ttl = int(policy.get("max_ttl_minutes", 43200))
-            if ttl_minutes < min_ttl or ttl_minutes > max_ttl:
-                errors.append(
-                    f"ttl '{raw_ttl}' ({ttl_minutes} min) fora do intervalo permitido [{min_ttl}, {max_ttl}] minutos."
-                )
-        except ValueError as exc:
-            errors.append(str(exc))
+            ov_b = float(approver_budget_override.strip())
+            min_b = float(policy.get("min_budget_brl", 10.0))
+            max_b = float(policy.get("max_sandbox_budget_brl", 10000.0))
+            if ov_b == 0:
+                budget_brl = 0.0
+            elif min_b <= ov_b <= max_b:
+                budget_brl = ov_b
+            else:
+                errors.append(f"budget do aprovador ({ov_b:.2f}) fora da faixa [{min_b:.2f}, {max_b:.2f}].")
+        except ValueError:
+            errors.append(f"budget do aprovador inválido: '{approver_budget_override}'.")
 
-    declared_ttl_min = data.get("ttl_minutes")
-    if declared_ttl_min is not None and ttl_minutes > 0 and int(declared_ttl_min) != ttl_minutes:
-        errors.append(
-            f"Divergência entre ttl ('{raw_ttl}' -> {ttl_minutes} min) e ttl_minutes declarado ({declared_ttl_min})."
-        )
+    # TTL: optional at PR open (`pending_approver`), resolved by approver LGTM directive (`finite` or `indefinite`) at pre-deploy
+    raw_ttl = approver_ttl_override.strip() or str(data.get("ttl", "")).strip()
+    ttl_mode = "pending_approver"
+    norm_ttl = "pending_approver"
+    ttl_minutes = 0
+    try:
+        ttl_mode, norm_ttl, ttl_minutes = normalize_ttl_value(raw_ttl)
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    if mode == "pre-deploy":
+        if lgtm_approved is False:
+            errors.append(
+                "APROVAÇÃO HUMANA AUSENTE: O deploy foi bloqueado porque não foi detectado comentário humano de `LGTM` + definição de TTL (`ttl=<dur>` ou `ttl=indefinido`) na PR."
+            )
+        if ttl_mode == "pending_approver":
+            errors.append(
+                "TTL NÃO DEFINIDO PELO APROVADOR: Antes do deploy, o aprovador deve comentar `LGTM ttl=7d` (prazo finito) ou `LGTM ttl=indefinido` (sem expiração por TTL)."
+            )
 
     database_type = str(data.get("database_type", "postgresql")).strip().lower()
-    if database_type not in {"postgresql", "mysql", "sqlserver", "none"}:
-        errors.append(
-            f"database_type inválido '{database_type}'. Permitidos: postgresql, mysql, sqlserver, none."
-        )
-    enable_redis = bool(data.get("enable_redis", False))
+    allowed_dbs = set(policy.get("allowed_database_types", ["postgresql", "mysql", "sqlserver", "none"]))
+    if database_type not in allowed_dbs:
+        errors.append(f"database_type inválido '{database_type}'. Permitidos: {sorted(allowed_dbs)}.")
 
+    enable_redis = bool(data.get("enable_redis", False))
     obs = data.get("observability_sre") or {}
     raw_emails = obs.get("alert_emails") if isinstance(obs, dict) else []
     alert_emails = [str(e).strip().lower() for e in (raw_emails or []) if str(e).strip()]
-    if not alert_emails or any(not _EMAIL_RE.fullmatch(e) for e in alert_emails):
-        errors.append(
-            "observability_sre.alert_emails obrigatório com ao menos 1 endereço de e-mail válido para alertas Cloud Monitoring."
-        )
+    if policy.get("require_alert_emails", True) and not alert_emails:
+        errors.append("observability_sre.alert_emails obrigatório (>= 1 e-mail de alerta Cloud Monitoring).")
+    for em in alert_emails:
+        if not _EMAIL_RE.fullmatch(em):
+            errors.append(f"E-mail de alerta inválido em observability_sre.alert_emails: '{em}'.")
     slo_avail = float(obs.get("slo_availability_goal", 0.995) if isinstance(obs, dict) else 0.995)
     slo_lat_ms = int(obs.get("slo_latency_p95_ms", 1500) if isinstance(obs, dict) else 1500)
 
@@ -194,12 +208,20 @@ def validate_manifest(manifest_path: pathlib.Path, policy: dict[str, Any]) -> di
         errors.append("sarif_security_verdict deve ser 'PASS' antes de aprovar provisionamento.")
 
     approval_status = str(data.get("approval_status", "")).strip().upper()
-    if approval_status not in {"PENDING_APPROVAL", "APPROVED_ON_MERGE", "APPROVED", "REJECTED"}:
+    if approval_status not in {
+        "PENDING_LGTM_AND_TTL",
+        "PENDING_APPROVAL",
+        "APPROVED_ON_MERGE",
+        "APPROVED",
+        "REJECTED",
+    }:
         errors.append(f"approval_status inválido '{approval_status}'.")
 
     seal = data.get("integrity_seal")
     if not isinstance(seal, dict):
-        errors.append("VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Bloco obrigatório 'integrity_seal' ausente em approval-manifest.json (o arquivo deve ser gerado exclusivamente pelo Agente ADK).")
+        errors.append(
+            "VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Bloco obrigatório 'integrity_seal' ausente em approval-manifest.json."
+        )
     else:
         seal_fields = seal.get("canonical_fields") or [
             "schema_version", "workload_slug", "request_type", "github_org", "solution_repo",
@@ -216,7 +238,7 @@ def validate_manifest(manifest_path: pathlib.Path, policy: dict[str, Any]) -> di
         computed_canonical_sha = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
         if computed_canonical_sha != seal.get("canonical_payload_sha256"):
             errors.append(
-                f"VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Os parâmetros de governança em approval-manifest.json (sha256={computed_canonical_sha[:12]}) divergem do selo original do Agente ({str(seal.get('canonical_payload_sha256'))[:12]})! Edição manual fora do Agente bloqueada."
+                f"VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Parâmetros em approval-manifest.json (sha256={computed_canonical_sha[:12]}) divergem do selo original ({str(seal.get('canonical_payload_sha256'))[:12]})."
             )
         comp_doc_name = "PRD.md" if request_type == "greenfield_new_project" else "ARCHITECTURE_REVIEW.md"
         comp_doc = req_dir / comp_doc_name
@@ -226,7 +248,7 @@ def validate_manifest(manifest_path: pathlib.Path, policy: dict[str, Any]) -> di
             ).hexdigest()
             if seal.get("companion_docs_sha256") and computed_docs_sha != seal.get("companion_docs_sha256"):
                 errors.append(
-                    "VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Os documentos APPROVAL_REQUEST.md / ARCHITECTURE_REVIEW.md foram modificados manualmente após a emissão do selo pelo Agente!"
+                    "VIOLAÇÃO DE INTEGRIDADE (ANTI-DRIFT): Documentos APPROVAL_REQUEST.md / PRD.md / ARCHITECTURE_REVIEW.md foram modificados fora do Agente."
                 )
         env_hmac_key = os.environ.get("MANIFEST_HMAC_SECRET", "").strip()
         if env_hmac_key:
@@ -244,8 +266,29 @@ def validate_manifest(manifest_path: pathlib.Path, policy: dict[str, Any]) -> di
         raise ValueError("Falha na validação determinística de governança:\n- " + "\n- ".join(errors))
 
     now = datetime.datetime.now(datetime.timezone.utc)
-    expires_at = now + datetime.timedelta(minutes=ttl_minutes)
+    if ttl_mode == "finite" and ttl_minutes > 0:
+        expires_at = now + datetime.timedelta(minutes=ttl_minutes)
+        exp_epoch = int(expires_at.timestamp())
+        exp_utc = expires_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        exp_epoch = 0
+        exp_utc = ""
+
     compare_url = f"https://github.com/{github_org}/{solution_repo}/compare/main...{git_tag}"
+    est_daily = float(data.get("estimated_daily_cost_brl") or 0.0)
+    est_monthly = float(data.get("estimated_monthly_cost_brl") or 0.0)
+    doms = (data.get("gclb_nip_io_edge_contract") or {}).get("domains") or {}
+    has_bff = bool(doms.get("backend_bff"))
+
+    allow_deploy = approval_status in {
+        "PENDING_LGTM_AND_TTL",
+        "APPROVED_ON_MERGE",
+        "APPROVED",
+        "PENDING_APPROVAL",
+    }
+    if mode == "pre-deploy" and (lgtm_approved is False or ttl_mode == "pending_approver"):
+        allow_deploy = False
+
     return {
         "workload_slug": workload_slug,
         "request_type": request_type,
@@ -259,17 +302,21 @@ def validate_manifest(manifest_path: pathlib.Path, policy: dict[str, Any]) -> di
         "target_gcp_project": target_project,
         "provisioner_service_account": sa_email,
         "budget_brl": f"{budget_brl:.2f}",
-        "ttl": raw_ttl,
+        "ttl": norm_ttl,
+        "ttl_mode": ttl_mode,
         "ttl_minutes": ttl_minutes,
         "database_type": database_type,
         "enable_redis": enable_redis,
+        "has_separate_bff": has_bff,
+        "estimated_daily_cost_brl": f"{est_daily:.2f}",
+        "estimated_monthly_cost_brl": f"{est_monthly:.2f}",
         "alert_emails_csv": ",".join(alert_emails),
         "slo_availability_goal": slo_avail,
         "slo_latency_p95_ms": slo_lat_ms,
         "approval_status": approval_status,
-        "allow_deploy": approval_status in {"APPROVED_ON_MERGE", "APPROVED", "PENDING_APPROVAL"},
-        "expires_at_epoch": int(expires_at.timestamp()),
-        "expires_at_utc": expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "allow_deploy": allow_deploy,
+        "expires_at_epoch": exp_epoch,
+        "expires_at_utc": exp_utc,
     }
 
 
@@ -277,6 +324,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Enforce provisioning governance policy.")
     parser.add_argument("--mode", choices=["validate-pr", "pre-deploy"], required=True)
     parser.add_argument("--manifest", required=True, help="Path to approval-manifest.json")
+    parser.add_argument("--approver-ttl", default="", help="TTL resolved from PR human LGTM comment")
+    parser.add_argument("--approver-budget", default="", help="Optional budget resolved from PR human LGTM comment")
+    parser.add_argument("--approver-budget-none", default="false")
+    parser.add_argument("--lgtm-approved", default="", help="'true' or 'false' from resolve_pr_lgtm_approval.py")
     parser.add_argument("--github-output", default="", help="Optional path to $GITHUB_OUTPUT")
     args = parser.parse_args()
 
@@ -284,12 +335,25 @@ def main() -> int:
     policy = load_policy(repo_root)
     manifest_path = pathlib.Path(args.manifest).resolve()
 
-    validated = validate_manifest(manifest_path, policy)
+    lgtm_flag: bool | None = None
+    if args.lgtm_approved.strip().lower() == "true":
+        lgtm_flag = True
+    elif args.lgtm_approved.strip().lower() == "false":
+        lgtm_flag = False
+
+    validated = validate_manifest(
+        manifest_path,
+        policy,
+        mode=args.mode,
+        approver_ttl_override=args.approver_ttl,
+        approver_budget_override=args.approver_budget,
+        approver_budget_explicit_none=args.approver_budget_none.strip().lower() == "true",
+        lgtm_approved=lgtm_flag,
+    )
     if args.mode == "pre-deploy" and validated["approval_status"] == "REJECTED":
         validated["allow_deploy"] = False
         print(
-            f"[GOVERNANCE GATE] Solicitação '{validated['workload_slug']}' marcada como REJECTED. "
-            "Provisionamento bloqueado."
+            f"[GOVERNANCE GATE] Solicitação '{validated['workload_slug']}' marcada como REJECTED. Provisionamento bloqueado."
         )
     else:
         print(
@@ -297,7 +361,8 @@ def main() -> int:
             f"repo={validated['github_org']}/{validated['solution_repo']}@{validated['git_tag']} "
             f"(sha={validated['expected_commit_sha'][:8]}, db={validated['database_type']}, "
             f"alerts={validated['alert_emails_csv']}) "
-            f"budget_brl=R$ {validated['budget_brl']} ttl={validated['ttl']}"
+            f"budget_brl=R$ {validated['budget_brl']} ttl={validated['ttl']} ({validated['ttl_mode']}) "
+            f"est_daily=R$ {validated['estimated_daily_cost_brl']}/dia"
         )
 
     if args.github_output:

@@ -11,6 +11,16 @@ on:
         description: "Slug da aplicação aprovada em requests/<workload_slug>/approval-manifest.json"
         required: true
         type: string
+      approver_ttl_override:
+        description: "TTL definido manualmente pelo aprovador (ex.: 7d, 4h ou indefinido)"
+        required: false
+        default: ""
+        type: string
+      approver_budget_override:
+        description: "Opcional: teto de custo em BRL (vazio = mantém manifesto ou opcional)"
+        required: false
+        default: ""
+        type: string
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -18,6 +28,8 @@ env:
 permissions:
   contents: write
   id-token: write
+  pull-requests: write
+  issues: write
 
 concurrency:
   group: provision-ernani-demo-argolis-singleton-plane
@@ -25,7 +37,7 @@ concurrency:
 
 jobs:
   provision-workload:
-    name: Enforce Budget/TTL/Alerts + Shared DB Import + Deploy to ernani-demo-argolis
+    name: Enforce LGTM+TTL Gate + Shared DB Import + Deploy to ernani-demo-argolis
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -39,7 +51,51 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Resolve & Enforce Mandatory Budget, TTL, Alerts, Tag Lock & Anti-Drift Seal
+      - name: Detect Merged PR Human LGTM + TTL Directive
+        id: lgtm
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SLUG: ${{ github.event.inputs.workload_slug }}
+          INPUT_TTL: ${{ github.event.inputs.approver_ttl_override }}
+          INPUT_BUDGET: ${{ github.event.inputs.approver_budget_override }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            MANIFEST="requests/${INPUT_SLUG}/approval-manifest.json"
+            if [[ -n "${INPUT_TTL}" ]]; then
+              {
+                echo "lgtm_approved=true"
+                echo "resolved_ttl=${INPUT_TTL}"
+                echo "resolved_budget_override_brl=${INPUT_BUDGET}"
+                echo "resolved_budget_explicit_none=false"
+                echo "approver=${GITHUB_ACTOR}"
+              } >> "$GITHUB_OUTPUT"
+            else
+              python3 scripts/resolve_pr_lgtm_approval.py \
+                --mode pre-deploy \
+                --repo "${GITHUB_REPOSITORY}" \
+                --commit-sha "${GITHUB_SHA}" \
+                --manifest "${MANIFEST}" \
+                --strict \
+                --github-output "$GITHUB_OUTPUT"
+            fi
+          else
+            MANIFEST=$(git diff --name-only HEAD~1 HEAD -- 'requests/*/approval-manifest.json' | head -n 1 || true)
+            if [[ -z "${MANIFEST}" || ! -f "${MANIFEST}" ]]; then
+              echo "lgtm_approved=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            python3 scripts/resolve_pr_lgtm_approval.py \
+              --mode pre-deploy \
+              --repo "${GITHUB_REPOSITORY}" \
+              --commit-sha "${GITHUB_SHA}" \
+              --manifest "${MANIFEST}" \
+              --post-comment \
+              --strict \
+              --github-output "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve & Enforce Governance Policy, Approver TTL/Budget, Alerts & Tag Lock
         id: policy
         env:
           INPUT_SLUG: ${{ github.event.inputs.workload_slug }}
@@ -61,6 +117,10 @@ jobs:
           python3 scripts/enforce_provisioning_policy.py \
             --mode pre-deploy \
             --manifest "${MANIFEST}" \
+            --approver-ttl "${{ steps.lgtm.outputs.resolved_ttl }}" \
+            --approver-budget "${{ steps.lgtm.outputs.resolved_budget_override_brl }}" \
+            --approver-budget-none "${{ steps.lgtm.outputs.resolved_budget_explicit_none }}" \
+            --lgtm-approved "${{ steps.lgtm.outputs.lgtm_approved }}" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Authenticate to Google Cloud (ernani-demo-argolis) via Keyless OIDC WIF
@@ -81,7 +141,11 @@ jobs:
           HMAC_KEY=$(gcloud secrets versions access latest --secret="sdlc-github-org-pat" --project="ernani-demo-argolis")
           MANIFEST_HMAC_SECRET="${HMAC_KEY}" python3 scripts/enforce_provisioning_policy.py \
             --mode pre-deploy \
-            --manifest "${{ steps.policy.outputs.manifest_path }}"
+            --manifest "${{ steps.policy.outputs.manifest_path }}" \
+            --approver-ttl "${{ steps.lgtm.outputs.resolved_ttl }}" \
+            --approver-budget "${{ steps.lgtm.outputs.resolved_budget_override_brl }}" \
+            --approver-budget-none "${{ steps.lgtm.outputs.resolved_budget_explicit_none }}" \
+            --lgtm-approved "${{ steps.lgtm.outputs.lgtm_approved }}"
 
       - name: Set up Terraform
         if: steps.policy.outputs.allow_deploy == 'true'
@@ -102,7 +166,12 @@ jobs:
           TARGET_GCP_PROJECT: ${{ steps.policy.outputs.target_gcp_project }}
           BUDGET_BRL: ${{ steps.policy.outputs.budget_brl }}
           TTL_LABEL: ${{ steps.policy.outputs.ttl }}
+          TTL_MODE: ${{ steps.policy.outputs.ttl_mode }}
           TTL_MINUTES: ${{ steps.policy.outputs.ttl_minutes }}
+          APPROVED_BY: ${{ steps.lgtm.outputs.approver }}
+          ESTIMATED_DAILY_COST_BRL: ${{ steps.policy.outputs.estimated_daily_cost_brl }}
+          ESTIMATED_MONTHLY_COST_BRL: ${{ steps.policy.outputs.estimated_monthly_cost_brl }}
+          HAS_SEPARATE_BFF: ${{ steps.policy.outputs.has_separate_bff }}
           DATABASE_TYPE: ${{ steps.policy.outputs.database_type }}
           ENABLE_REDIS: ${{ steps.policy.outputs.enable_redis }}
           ALERT_EMAILS_CSV: ${{ steps.policy.outputs.alert_emails_csv }}
@@ -126,7 +195,7 @@ jobs:
           git config user.email "114523+ernani@users.noreply.github.com"
           git add "active-leases/${{ steps.policy.outputs.workload_slug }}.json"
           if ! git diff --cached --quiet; then
-            git commit -m "chore(lease): activate ${{ steps.policy.outputs.workload_slug }}@${{ steps.policy.outputs.git_tag }} (db=${{ steps.policy.outputs.database_type }}, budget=R$ ${{ steps.policy.outputs.budget_brl }}, ttl=${{ steps.policy.outputs.ttl }}) [skip ci]"
+            git commit -m "chore(lease): activate ${{ steps.policy.outputs.workload_slug }}@${{ steps.policy.outputs.git_tag }} (db=${{ steps.policy.outputs.database_type }}, budget=R$ ${{ steps.policy.outputs.budget_brl }}, ttl=${{ steps.policy.outputs.ttl }}, approver=${{ steps.lgtm.outputs.approver }}) [skip ci]"
             git pull --rebase "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" main
             git push "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           fi
@@ -138,14 +207,13 @@ jobs:
             echo "## Provisionamento Aprovado Concluído em \`ernani-demo-argolis\`"
             echo ""
             echo "- **Workload**: \`${{ steps.policy.outputs.workload_slug }}\`"
+            echo "- **Aprovador Humano (`LGTM`)**: \`@${{ steps.lgtm.outputs.approver }}\`"
             echo "- **Repositório & Tag**: \`${{ steps.policy.outputs.github_org }}/${{ steps.policy.outputs.solution_repo }}@${{ steps.policy.outputs.git_tag }}\` (\`${{ steps.policy.outputs.expected_commit_sha }}\`)"
             echo "- **Diff vs \`main\`**: [${{ steps.deploy.outputs.ahead_main }} ahead / ${{ steps.deploy.outputs.behind_main }} behind \`main\`](${{ steps.deploy.outputs.compare_url }})"
             echo "- **Servidor Singleton Compartilhado (\`${{ steps.policy.outputs.database_type }}\`)**: \`${{ steps.deploy.outputs.shared_sql_instance || 'stateless' }}\`"
-            echo "- **Dashboard SRE, SLOs & Rateio FinOps**: [Abrir no Cloud Monitoring](${{ steps.deploy.outputs.dashboard_url }})"
-            echo "- **Canais de Alerta por E-mail**: \`${{ steps.policy.outputs.alert_emails_csv }}\`"
-            echo "- **Orçamento Máximo Forçado**: **R$ ${{ steps.policy.outputs.budget_brl }}**"
-            echo "- **HTTPS validado (certificado SSL confiável nos 3 hosts)**: \`${{ steps.deploy.outputs.https_verified || 'false' }}\` em \`${{ steps.deploy.outputs.https_verified_at_utc || 'n/a' }}\` (${{ steps.deploy.outputs.ssl_wait_minutes || '?' }} min após o deploy)"
-            echo "- **Tempo de Vida (TTL) Forçado**: **\`${{ steps.policy.outputs.ttl }}\` (${{ steps.policy.outputs.ttl_minutes }} minutos), contados a partir da validação HTTPS** — iniciado em \`${{ steps.deploy.outputs.ttl_started_at_utc }}\`, autodestruição programada para \`${{ steps.deploy.outputs.expires_at_utc }}\`"
+            echo "- **Custo Estimado (Diário / Mensal)**: **R$ ${{ steps.policy.outputs.estimated_daily_cost_brl }}/dia** (~R$ ${{ steps.policy.outputs.estimated_monthly_cost_brl }}/mês)"
+            echo "- **Teto de Custo (\`budget_brl\`)**: **R$ ${{ steps.policy.outputs.budget_brl }}** (0.00 = sem teto fixado)"
+            echo "- **Tempo de Vida (\`ttl\`)**: **\`${{ steps.policy.outputs.ttl }}\`** (modo: \`${{ steps.policy.outputs.ttl_mode }}\`, expira em: \`${{ steps.deploy.outputs.expires_at_utc || 'indefinido' }}\`)"
             echo "- **URL Frontend (HTTPS)**: ${{ steps.deploy.outputs.web_url }}"
             echo "- **URL API (HTTPS)**: ${{ steps.deploy.outputs.api_url }}"
           } >> "$GITHUB_STEP_SUMMARY"
