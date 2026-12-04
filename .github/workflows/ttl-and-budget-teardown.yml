@@ -113,7 +113,11 @@ jobs:
           if [[ "${{ steps.check.outputs.needs_teardown }}" == "true" ]]; then
             git rm -r -f --ignore-unmatch -- teardown-triggers/ || true
           fi
-          git add -A active-leases/ cost-ledger/
+          for p in active-leases cost-ledger; do
+            if [ -e "$p" ] || git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then
+              git add -A -- "$p"
+            fi
+          done
           if ! git diff --cached --quiet; then
             git commit -m "chore(finops-reaper): update pro-rata cost ledger (daily=R$ ${{ steps.check.outputs.portfolio_daily_brl }}) / teardown (${{ steps.destroy.outputs.destroyed_slugs || 'none' }}) [skip ci]"
             git pull --rebase "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" main

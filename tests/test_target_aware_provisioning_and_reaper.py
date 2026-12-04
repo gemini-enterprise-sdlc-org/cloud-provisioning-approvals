@@ -668,6 +668,31 @@ class TestProvisionShellAndWorkflowWiring(unittest.TestCase):
         self.assertIn("reaper_policy", val_wf)
         self.assertIn("code_pr_url", val_wf)
 
+    def test_ttl_sweeper_guards_optional_cost_ledger_git_add(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "ttl-and-budget-teardown.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        self.assertNotIn("git add -A active-leases/ cost-ledger/", wf_text)
+        self.assertIn("for p in active-leases cost-ledger; do", wf_text)
+        self.assertIn("git ls-files --error-unmatch", wf_text)
+
+        # Extract the guarded loop and execute it in a real temp git repo without cost-ledger/
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+            (tmp_path / "active-leases").mkdir()
+            (tmp_path / "active-leases" / ".gitkeep").write_text("", encoding="utf-8")
+            script = (
+                "set -euo pipefail\n"
+                "for p in active-leases cost-ledger; do\n"
+                "  if [ -e \"$p\" ] || git ls-files --error-unmatch -- \"$p\" >/dev/null 2>&1; then\n"
+                "    git add -A -- \"$p\"\n"
+                "  fi\n"
+                "done\n"
+            )
+            proc = subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

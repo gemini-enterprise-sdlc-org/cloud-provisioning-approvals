@@ -1291,7 +1291,7 @@ class TestPipelineWiring(unittest.TestCase):
 
     def test_teardown_workflow_wiring(self):
         text = (REPO_ROOT / ".github" / "workflows" / "ttl-and-budget-teardown.yml").read_text(encoding="utf-8")
-        self.assertLess(text.index("Commit Decommission Audit Trail to main"), text.index("python3 scripts/reap_idle_shared_backing.py"))
+        self.assertLess(text.index("Commit Updated Cost Ledger & Decommission Audit Trail to main"), text.index("python3 scripts/reap_idle_shared_backing.py"))
         self.assertIn("github-oidc-approvals", text)
         try:
             import yaml  # noqa: PLC0415
