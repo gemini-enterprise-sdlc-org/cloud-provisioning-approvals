@@ -1,0 +1,2 @@
+# Local / CI unit-test dependencies only (production GitHub Actions scripts stay stdlib-only)
+PyYAML>=6.0

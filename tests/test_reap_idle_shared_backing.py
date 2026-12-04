@@ -1307,10 +1307,11 @@ class TestPipelineWiring(unittest.TestCase):
         self.assertNotIn("if", auth)
         self.assertEqual(auth["id"], "auth")
         self.assertNotIn("if", steps["Set up Google Cloud SDK"])
-        check = steps["Check if any active lease requires teardown"]
+        check = steps["Accrue Hourly Pro-Rata FinOps Cost Ledger & Evaluate Reaper Triggers"]
         self.assertIn("REPORT_ONLY", check["env"])
-        self.assertIn('print("needs_teardown=false")', check["run"])
-        reap = steps["FinOps — Stop/Remove Idle Shared Infra (DB servers, Redis, GCLB) when no workload uses them"]
+        self.assertIn("python3 scripts/update_cost_ledger_and_check_reaper.py", check["run"])
+        self.assertIn('--report-only "${REPORT_ONLY}"', check["run"])
+        reap = steps["FinOps — Stop/Remove Idle Shared Infra (DB servers, Redis/Valkey, GCLB) when no workload uses them"]
         self.assertIn("!cancelled()", reap["if"])
         self.assertIn("steps.auth.outcome == 'success'", reap["if"])
         self.assertIn("vars.FINOPS_REAPER_ENABLED != 'false'", reap["if"])
