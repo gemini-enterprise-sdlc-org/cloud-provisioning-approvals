@@ -1,0 +1,48 @@
+{
+  "workload_slug": "gov-procurement-isv-radar",
+  "status": "ACTIVE",
+  "deploy_target_mode": "vertex_agent_engine_inplace_update",
+  "reaper_policy": "protect_inplace",
+  "teardown_mode": "protect_inplace_no_destroy",
+  "code_pr_url": "https://github.com/gemini-enterprise-sdlc-org/gov-procurement-isv-radar/pull/1",
+  "target_gcp_project": "ernani-demo-argolis",
+  "region": "us-central1",
+  "github_org": "gemini-enterprise-sdlc-org",
+  "solution_repo": "gov-procurement-isv-radar",
+  "git_tag": "GCP_DEPLOYED_VERSION",
+  "deployed_commit_sha": "86da4cc0e6d59cae135da263d0530affa14a6980",
+  "commits_ahead_of_main": 3,
+  "commits_behind_main": 0,
+  "compare_against_main_url": "https://github.com/gemini-enterprise-sdlc-org/gov-procurement-isv-radar/compare/main...GCP_DEPLOYED_VERSION",
+  "reasoning_engine_id": "projects/270170641495/locations/us-central1/reasoningEngines/5308590847850184704",
+  "companion_cloud_run_services": [
+    {
+      "service": "gov-sow-validator-mcp",
+      "region": "southamerica-east1",
+      "source_dir": "mcp_servers/sow_validator_mcp"
+    },
+    {
+      "service": "gov-pncp-lexml-mcp",
+      "region": "southamerica-east1",
+      "source_dir": "mcp_servers/pncp_lexml_mcp"
+    }
+  ],
+  "deployed_companion_services": [],
+  "database_type": "none",
+  "enable_redis": false,
+  "alert_emails": "ernanimartins@google.com",
+  "approved_by": "ernani",
+  "budget_brl": 0.0,
+  "accrued_cost_brl": 0.0,
+  "simulated_spend_brl": 0.0,
+  "estimated_daily_cost_brl": 6.38,
+  "estimated_monthly_cost_brl": 191.4,
+  "last_cost_accrual_epoch": 1796743780,
+  "deployed_at_epoch": 1796743780,
+  "deployed_at_utc": "2026-12-08T15:29:40Z",
+  "ttl": "indefinido",
+  "ttl_mode": "indefinite",
+  "ttl_minutes": 0,
+  "expires_at_epoch": 0,
+  "expires_at_utc": ""
+}
