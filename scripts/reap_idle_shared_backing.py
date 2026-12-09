@@ -70,6 +70,9 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Callable, Iterable, Sequence
 
 DEFAULT_PROJECT = "ernani-demo-argolis"
@@ -77,6 +80,9 @@ DEFAULT_REGION = "southamerica-east1"
 DEFAULT_RUN_REGIONS: tuple[str, ...] = ("southamerica-east1", "us-central1")
 DEFAULT_REPO = "gemini-enterprise-sdlc-org/cloud-provisioning-approvals"
 DEFAULT_GRACE_MINUTES = 10
+SOLUTION_ATTRIBUTION_LABEL_KEY = "goog-packaged-solution"
+DEFAULT_SOLUTION_ATTRIBUTION_SLUG = "ge-sdlc-software-factory"
+LABEL_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 PIPELINE_SERVICE_ACCOUNT = "sdlc-provisioner-sa@ernani-demo-argolis.iam.gserviceaccount.com"
 PROVISION_WORKFLOW = "provision-approved-workload.yml"
 MANAGED_BY_VALUE = "cloud-provisioning-approvals"
@@ -387,6 +393,74 @@ class Gcp:
         res = self._run(["sql", "operations", "wait", operation, f"--timeout={int(timeout_s)}"])
         if res.returncode != 0:
             raise ExternalQueryError(f"operação Cloud SQL {operation} não concluída: {_safe(res.stderr or res.stdout)}")
+
+    def print_access_token(self) -> str:
+        res = self.runner([self.gcloud, "auth", "print-access-token"])
+        if res.returncode != 0:
+            raise ExternalQueryError(
+                f"gcloud auth print-access-token falhou (rc={res.returncode}): {_safe(res.stderr or res.stdout)}"
+            )
+        token = (res.stdout or "").strip()
+        if not token:
+            raise ExternalQueryError("gcloud auth print-access-token retornou token vazio")
+        return token
+
+    def ensure_sql_user_label(
+        self,
+        name: str,
+        key: str,
+        value: str,
+        existing_labels: dict[str, Any] | None = None,
+        *,
+        timeout_s: int = 180,
+        http_patch: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> str:
+        """Garante um userLabel em instância Cloud SQL RUNNABLE via Cloud SQL Admin API v1 (idempotente)."""
+        merged: dict[str, str] = {
+            str(k): str(v) for k, v in (existing_labels or {}).items() if str(k).strip()
+        }
+        if merged.get(key) == value:
+            return ""
+        merged[key] = value
+        token = self.print_access_token()
+        url = (
+            "https://sqladmin.googleapis.com/v1/projects/"
+            f"{urllib.parse.quote(self.project, safe='')}/instances/"
+            f"{urllib.parse.quote(name, safe='')}"
+        )
+        payload = {"settings": {"userLabels": merged}}
+        if http_patch is not None:
+            resp = http_patch(url, token, payload) or {}
+        else:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                method="PATCH",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as fh:
+                    raw = fh.read().decode("utf-8")
+                resp = json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as exc:
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                raise ExternalQueryError(
+                    f"Cloud SQL Admin v1 PATCH falhou (HTTP {exc.code}): {_safe(body or str(exc))}"
+                ) from exc
+            except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+                raise ExternalQueryError(f"Cloud SQL Admin v1 PATCH falhou: {_safe(str(exc))}") from exc
+        op_name = str(resp.get("name") or "").strip() if isinstance(resp, dict) else ""
+        op_status = str(resp.get("status") or "").upper() if isinstance(resp, dict) else ""
+        if op_name and op_status != "DONE":
+            self.wait_sql_operation(op_name, timeout_s=max(30, int(timeout_s)))
+        return op_name
 
     def delete_redis(self, name: str, region: str) -> str:
         return self._mutate(["redis", "instances", "delete", name, f"--region={region}", "--async", "--quiet"])
@@ -1516,6 +1590,9 @@ def resume_shared_backing(
     dry_run: bool = False,
     pipeline_sa: str = PIPELINE_SERVICE_ACCOUNT,
     repair_gclb: bool = True,
+    enable_solution_attribution: bool = True,
+    attribution_label_slug: str = "",
+    http_patch: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     log: Callable[[str], None] = print,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -1598,6 +1675,37 @@ def resume_shared_backing(
                             except ExternalQueryError as exc:
                                 log(f"{prefix} tentativa de religar '{sql_name}' falhou ({exc}); repetindo.")
                     elif state == "RUNNABLE" and policy == "ALWAYS" and not pending:
+                        slug = attribution_label_slug.strip() if enable_solution_attribution else ""
+                        if slug:
+                            if not LABEL_VALUE_RE.fullmatch(slug):
+                                log(f"::warning::{prefix} slug de atribuição inválido '{_safe(slug, 64)}' ignorado.")
+                            else:
+                                existing_labels = (info.get("settings") or {}).get("userLabels") or {}
+                                if existing_labels.get(SOLUTION_ATTRIBUTION_LABEL_KEY) != slug:
+                                    if dry_run:
+                                        log(
+                                            f"{prefix} aplicaria label {SOLUTION_ATTRIBUTION_LABEL_KEY}={slug} "
+                                            f"em '{sql_name}' via Cloud SQL Admin v1 PATCH."
+                                        )
+                                    else:
+                                        try:
+                                            op = gcp.ensure_sql_user_label(
+                                                sql_name,
+                                                SOLUTION_ATTRIBUTION_LABEL_KEY,
+                                                slug,
+                                                existing_labels=existing_labels,
+                                                timeout_s=min(180, max(60, int(timeout_s))),
+                                                http_patch=http_patch,
+                                            )
+                                            log(
+                                                f"{prefix} label {SOLUTION_ATTRIBUTION_LABEL_KEY}={slug} sincronizado "
+                                                f"em '{sql_name}' (operação {op or 'ok'})."
+                                            )
+                                        except ExternalQueryError as exc:
+                                            log(
+                                                f"::warning::{prefix} falha não-bloqueante ao sincronizar label "
+                                                f"{SOLUTION_ATTRIBUTION_LABEL_KEY} em '{sql_name}': {exc}"
+                                            )
                         log(
                             f"{prefix} '{sql_name}' RUNNABLE (activation-policy=ALWAYS)"
                             + (f" após {int(clock() - started)}s de espera" if polls > 1 else "")
@@ -1678,6 +1786,17 @@ def _parse_resume_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--poll-seconds", type=int, default=15)
     parser.add_argument("--dry-run", type=str_to_bool, default=False)
     parser.add_argument("--repair-gclb", type=str_to_bool, default=True, help="Concluir remoção parcial do GCLB compartilhado (fase wait)")
+    parser.add_argument(
+        "--enable-solution-attribution",
+        type=str_to_bool,
+        default=True,
+        help="Sincronizar label non-PII goog-packaged-solution no singleton Cloud SQL ao acordar (opt-out com false)",
+    )
+    parser.add_argument(
+        "--attribution-label-slug",
+        default="",
+        help="Slug non-PII para goog-packaged-solution no singleton Cloud SQL (vazio = nao sincronizar)",
+    )
     return parser.parse_args(list(argv))
 
 
@@ -1698,6 +1817,8 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner) 
             poll_s=rargs.poll_seconds,
             dry_run=rargs.dry_run,
             repair_gclb=rargs.repair_gclb,
+            enable_solution_attribution=rargs.enable_solution_attribution,
+            attribution_label_slug=rargs.attribution_label_slug,
         )
     if args_list and args_list[0] == "reap":
         args_list = args_list[1:]

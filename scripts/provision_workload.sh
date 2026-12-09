@@ -202,6 +202,8 @@ case "${DEPLOY_TARGET_MODE}" in
     fi
 
     echo "=== [4/8] Initializing Terraform & Reconciling Shared Singleton GCLB / DB / Redis State ==="
+    ENABLE_SOLUTION_ATTRIBUTION="${ENABLE_SOLUTION_ATTRIBUTION:-true}"
+    SOLUTION_ATTRIBUTION_SLUG="${SOLUTION_ATTRIBUTION_SLUG:-ge-sdlc-software-factory}"
     python3 "${APPROVALS_ROOT}/scripts/reap_idle_shared_backing.py" resume \
       --project="${TARGET_GCP_PROJECT}" \
       --engine="${DATABASE_TYPE}" \
@@ -209,7 +211,9 @@ case "${DEPLOY_TARGET_MODE}" in
       --region="${REGION}" \
       --phase=wait \
       --timeout-seconds="${SHARED_DB_RESUME_TIMEOUT_SECONDS}" \
-      --dry-run="${SHARED_DB_RESUME_DRY_RUN}"
+      --dry-run="${SHARED_DB_RESUME_DRY_RUN}" \
+      --enable-solution-attribution="${ENABLE_SOLUTION_ATTRIBUTION,,}" \
+      --attribution-label-slug="${SOLUTION_ATTRIBUTION_SLUG}"
 
     TF_BUNDLE="/tmp/tf-bundle-${WORKLOAD_SLUG}.tar.gz"
     tar -czf "${TF_BUNDLE}" -C "${SRC_DIR}" infra/terraform functions 2>/dev/null || tar -czf "${TF_BUNDLE}" -C "${SRC_DIR}" infra/terraform

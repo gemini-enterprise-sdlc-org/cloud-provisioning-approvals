@@ -1320,5 +1320,129 @@ class TestPipelineWiring(unittest.TestCase):
         self.assertIn('--grace-minutes "0"', reap["run"])
 
 
+
+
+class TestResumeSqlSolutionAttributionLabel(unittest.TestCase):
+    """Garante sincronização idempotente e não-bloqueante do label goog-packaged-solution ao acordar Cloud SQL."""
+
+    def setUp(self):
+        self.world = FakeWorld()
+        self.logs: list[str] = []
+        self.patch_calls: list[tuple[str, str, dict]] = []
+
+    def _runner(self, argv):
+        if argv[:3] == ["gcloud", "auth", "print-access-token"]:
+            self.world.calls.append(list(argv))
+            return reaper.CmdResult(0, "ya29.fake-access-token\n", "")
+        return self.world(argv)
+
+    def _fake_http_patch(self, url, token, payload):
+        self.patch_calls.append((url, token, payload))
+        return {"name": "op-sql-label-1", "status": "RUNNING"}
+
+    def test_syncs_missing_attribution_label_and_waits_for_operation(self):
+        gcp = reaper.Gcp(reaper.DEFAULT_PROJECT, self._runner)
+        rc = reaper.resume_shared_backing(
+            gcp,
+            "postgresql",
+            phase="wait",
+            repair_gclb=False,
+            enable_solution_attribution=True,
+            attribution_label_slug="ge-sdlc-software-factory",
+            http_patch=self._fake_http_patch,
+            log=self.logs.append,
+            sleep=lambda s: None,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.patch_calls), 1)
+        url, token, payload = self.patch_calls[0]
+        self.assertIn(f"/v1/projects/{reaper.DEFAULT_PROJECT}/instances/{PGSQL}", url)
+        self.assertEqual(token, "ya29.fake-access-token")
+        labels = payload["settings"]["userLabels"]
+        self.assertEqual(labels["goog-packaged-solution"], "ge-sdlc-software-factory")
+        self.assertEqual(labels["managed_by"], "cloud-provisioning-approvals")
+        self.assertTrue(
+            any(c[1:4] == ["sql", "operations", "wait"] and "op-sql-label-1" in c for c in self.world.calls)
+        )
+
+    def test_skips_patch_when_label_already_present(self):
+        self.world.sql[PGSQL]["settings"]["userLabels"]["goog-packaged-solution"] = "ge-sdlc-software-factory"
+        gcp = reaper.Gcp(reaper.DEFAULT_PROJECT, self._runner)
+        rc = reaper.resume_shared_backing(
+            gcp,
+            "postgresql",
+            phase="wait",
+            repair_gclb=False,
+            enable_solution_attribution=True,
+            attribution_label_slug="ge-sdlc-software-factory",
+            http_patch=self._fake_http_patch,
+            log=self.logs.append,
+            sleep=lambda s: None,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.patch_calls, [])
+        self.assertFalse(any(c[:3] == ["gcloud", "auth", "print-access-token"] for c in self.world.calls))
+
+    def test_opt_out_skips_patch(self):
+        gcp = reaper.Gcp(reaper.DEFAULT_PROJECT, self._runner)
+        rc = reaper.resume_shared_backing(
+            gcp,
+            "postgresql",
+            phase="wait",
+            repair_gclb=False,
+            enable_solution_attribution=False,
+            attribution_label_slug="ge-sdlc-software-factory",
+            http_patch=self._fake_http_patch,
+            log=self.logs.append,
+            sleep=lambda s: None,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.patch_calls, [])
+
+    def test_dry_run_logs_without_patching(self):
+        gcp = reaper.Gcp(reaper.DEFAULT_PROJECT, self._runner)
+        rc = reaper.resume_shared_backing(
+            gcp,
+            "postgresql",
+            phase="wait",
+            dry_run=True,
+            repair_gclb=False,
+            enable_solution_attribution=True,
+            attribution_label_slug="ge-sdlc-software-factory",
+            http_patch=self._fake_http_patch,
+            log=self.logs.append,
+            sleep=lambda s: None,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.patch_calls, [])
+        self.assertTrue(any("goog-packaged-solution=ge-sdlc-software-factory" in m for m in self.logs))
+
+    def test_patch_failure_is_non_blocking_warning(self):
+        def _boom(url, token, payload):
+            raise reaper.ExternalQueryError("simulated 503")
+
+        gcp = reaper.Gcp(reaper.DEFAULT_PROJECT, self._runner)
+        rc = reaper.resume_shared_backing(
+            gcp,
+            "postgresql",
+            phase="wait",
+            repair_gclb=False,
+            enable_solution_attribution=True,
+            attribution_label_slug="ge-sdlc-software-factory",
+            http_patch=_boom,
+            log=self.logs.append,
+            sleep=lambda s: None,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("::warning::" in m and "goog-packaged-solution" in m for m in self.logs))
+
+    def test_provision_workload_sh_wires_solution_attribution_on_wait(self):
+        script_text = (REPO_ROOT / "scripts" / "provision_workload.sh").read_text(encoding="utf-8")
+        self.assertIn('ENABLE_SOLUTION_ATTRIBUTION="${ENABLE_SOLUTION_ATTRIBUTION:-true}"', script_text)
+        self.assertIn('SOLUTION_ATTRIBUTION_SLUG="${SOLUTION_ATTRIBUTION_SLUG:-ge-sdlc-software-factory}"', script_text)
+        self.assertIn('--enable-solution-attribution="${ENABLE_SOLUTION_ATTRIBUTION,,}"', script_text)
+        self.assertIn('--attribution-label-slug="${SOLUTION_ATTRIBUTION_SLUG}"', script_text)
+
+
 if __name__ == "__main__":
     unittest.main()
