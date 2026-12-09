@@ -3,7 +3,7 @@
 
 Each request is a JSON file in `lifecycle-requests/` written by the ADK agent
 (`request_workload_lifecycle_override`). The script:
-  1. verifies the HMAC-SHA256 integrity seal (key = Secret Manager `sdlc-github-org-pat`);
+  1. verifies the HMAC-SHA256 integrity seal (key = Secret Manager `sdlc-manifest-hmac-secret`);
   2. checks the requester against `lifecycle_override_approvers` in policies/governance-policy.json;
   3. checks that `active-leases/<slug>.json` is ACTIVE;
   4. decommission: sets `expires_at_epoch = now` and writes `teardown-triggers/<slug>-<now>.json`
@@ -85,65 +85,18 @@ def load_policy(repo_root: pathlib.Path) -> dict[str, Any]:
 
 
 def recreate_scheduler(lease: dict[str, Any], slug: str, exp_epoch: int, ttl_label: str, gh_pat: str) -> str:
-    """Re-times Cloud Scheduler `ttl-exp-<slug>` (same contract as provision_workload.sh). Returns a status note."""
-    if not shutil.which("gcloud"):
-        return "gcloud indisponível: Cloud Scheduler não reprogramado"
-    if not gh_pat:
-        return "PAT indisponível: Cloud Scheduler não reprogramado"
+    """Removes any legacy static-PAT Cloud Scheduler job; keyless WIF cron handles TTL teardown."""
+    _ = (exp_epoch, ttl_label, gh_pat)
     project = str(lease.get("target_gcp_project") or "ernani-demo-argolis")
     region = str(lease.get("region") or "southamerica-east1")
-    org = str(lease.get("github_org") or "gemini-enterprise-sdlc-org")
     job = f"ttl-exp-{slug}"
-    fire = datetime.datetime.fromtimestamp(exp_epoch + 60, tz=datetime.timezone.utc)
-    cron = f"{fire.minute} {fire.hour} {fire.day} {fire.month} *"
-    exp_utc = utc_iso(exp_epoch)
-    trigger_uri = (
-        f"https://api.github.com/repos/{org}/cloud-provisioning-approvals/contents/"
-        f"teardown-triggers/{slug}-{exp_epoch}.json"
-    )
-    content = json.dumps({"workload_slug": slug, "expires_at_utc": exp_utc, "ttl": ttl_label}) + "\n"
-    body = json.dumps(
-        {
-            "message": f"chore(ttl-trigger): auto-expire {slug} after {ttl_label}",
-            "branch": "main",
-            "content": base64.b64encode(content.encode()).decode("ascii"),
-        },
-        separators=(",", ":"),
-    )
-    subprocess.run(
-        ["gcloud", "scheduler", "jobs", "delete", job, f"--location={region}", f"--project={project}", "--quiet"],
-        check=False,
-        capture_output=True,
-    )
-    proc = subprocess.run(
-        [
-            "gcloud",
-            "scheduler",
-            "jobs",
-            "create",
-            "http",
-            job,
-            f"--location={region}",
-            f"--project={project}",
-            f"--schedule={cron}",
-            "--time-zone=Etc/UTC",
-            f"--uri={trigger_uri}",
-            "--http-method=PUT",
-            "--headers=Authorization=Bearer "
-            + gh_pat
-            + ",Accept=application/vnd.github+json,Content-Type=application/json,"
-            "X-GitHub-Api-Version=2022-11-28,User-Agent=sdlc-ttl-scheduler",
-            f"--message-body={body}",
-            "--quiet",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").replace(gh_pat, "***").strip()[:300]
-        return f"falha ao reprogramar Cloud Scheduler {job}: {err}"
-    return f"Cloud Scheduler {job} reprogramado para {cron} (UTC)"
+    if shutil.which("gcloud"):
+        subprocess.run(
+            ["gcloud", "scheduler", "jobs", "delete", job, f"--location={region}", f"--project={project}", "--quiet"],
+            check=False,
+            capture_output=True,
+        )
+    return "Zero-PAT: Cloud Scheduler HTTP com token estático desativado; cron keyless WIF ttl-and-budget-teardown.yml (*/15 * * * *) aplicará o novo TTL"
 
 
 def process_request(

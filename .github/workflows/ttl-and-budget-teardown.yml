@@ -6,12 +6,12 @@ on:
     paths:
       - "teardown-triggers/**"
   schedule:
-    # Rede de segurança FinOps (a cada hora):
+    # Rede de segurança FinOps & TTL Zero-PAT (a cada 15 min via WIF keyless):
     # 1. Atualiza o ledger pro-rata de custos (fatia horária + DMVs) de TODOS os active-leases
-    # 2. Desprovisiona workloads com TTL finito vencido ou teto budget_brl atingido
+    # 2. Desprovisiona workloads com TTL finito vencido ou teto budget_brl atingido (sem PAT estático no Cloud Scheduler)
     # 3. Para/remove infra compartilhada ociosa (Cloud SQL, Redis/Valkey, GCLB)
     # 4. Varre assets temporários do GCS com >30d de inatividade ou sessão deletada no GE (HTTP 404)
-    - cron: "41 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       workload_slug:
@@ -85,6 +85,15 @@ jobs:
       - name: Set up Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Mint Ephemeral GitHub App Token (sdlc-factory-bot-70819f[bot])
+        id: bot-token
+        run: |
+          set -euo pipefail
+          BOT_TOKEN="$(gcloud secrets versions access latest --secret="sdlc-github-app-credentials" --project="ernani-demo-argolis" | python3 scripts/mint_github_app_token.py --stdin)"
+          echo "::add-mask::${BOT_TOKEN}"
+          echo "token=${BOT_TOKEN}" >> "$GITHUB_OUTPUT"
+          echo "Minted ephemeral GitHub App installation token for sdlc-factory-bot-70819f[bot] (prefix=${BOT_TOKEN:0:4})."
+
       - name: Set up Terraform
         if: steps.check.outputs.needs_teardown == 'true'
         uses: hashicorp/setup-terraform@v3
@@ -106,10 +115,13 @@ jobs:
         if: ${{ github.event.inputs.reap_idle_dry_run != 'true' && steps.auth.outcome == 'success' }}
         run: |
           set -euo pipefail
-          GH_PAT=$(gcloud secrets versions access latest --secret="sdlc-github-org-pat" --project="ernani-demo-argolis")
+          BOT_TOKEN="$(gcloud secrets versions access latest --secret="sdlc-github-app-credentials" --project="ernani-demo-argolis" | python3 scripts/mint_github_app_token.py --stdin)"
+          echo "::add-mask::${BOT_TOKEN}"
+          AUTH_B64="$(printf 'x-access-token:%s' "${BOT_TOKEN}" | base64 -w 0)"
+          echo "::add-mask::${AUTH_B64}"
           git config --local --unset-all http.https://github.com/.extraheader || true
-          git config user.name "Ernani Joppert Pontes Martins"
-          git config user.email "114523+ernani@users.noreply.github.com"
+          git config user.name "sdlc-factory-bot-70819f[bot]"
+          git config user.email "5882938+sdlc-factory-bot-70819f[bot]@users.noreply.github.com"
           if [[ "${{ steps.check.outputs.needs_teardown }}" == "true" ]]; then
             git rm -r -f --ignore-unmatch -- teardown-triggers/ || true
           fi
@@ -120,8 +132,16 @@ jobs:
           done
           if ! git diff --cached --quiet; then
             git commit -m "chore(finops-reaper): update pro-rata cost ledger (daily=R$ ${{ steps.check.outputs.portfolio_daily_brl }}) / teardown (${{ steps.destroy.outputs.destroyed_slugs || 'none' }}) [skip ci]"
-            git pull --rebase "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" main
-            git push "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            GIT_TERMINAL_PROMPT=0 \
+            git pull --rebase "https://github.com/${GITHUB_REPOSITORY}.git" main
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            GIT_TERMINAL_PROMPT=0 \
+            git push "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           fi
 
       - name: FinOps — Stop/Remove Idle Shared Infra (DB servers, Redis/Valkey, GCLB) when no workload uses them

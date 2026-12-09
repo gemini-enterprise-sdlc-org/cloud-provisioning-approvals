@@ -55,9 +55,11 @@ jobs:
         if: steps.detect.outputs.pending_count != '0'
         run: |
           set -euo pipefail
-          GH_PAT=$(gcloud secrets versions access latest --secret="sdlc-github-org-pat" --project="ernani-demo-argolis")
-          echo "::add-mask::${GH_PAT}"
-          GH_PAT="${GH_PAT}" LIFECYCLE_HMAC_KEY="${GH_PAT}" python3 scripts/apply_lifecycle_override.py \
+          LIFECYCLE_HMAC_KEY="$(gcloud secrets versions access latest --secret="sdlc-manifest-hmac-secret" --project="ernani-demo-argolis")"
+          echo "::add-mask::${LIFECYCLE_HMAC_KEY}"
+          BOT_TOKEN="$(gcloud secrets versions access latest --secret="sdlc-github-app-credentials" --project="ernani-demo-argolis" | python3 scripts/mint_github_app_token.py --stdin)"
+          echo "::add-mask::${BOT_TOKEN}"
+          GH_PAT="${BOT_TOKEN}" LIFECYCLE_HMAC_KEY="${LIFECYCLE_HMAC_KEY}" python3 scripts/apply_lifecycle_override.py \
             --github-output "$GITHUB_OUTPUT" \
             --commit-message-file /tmp/lifecycle-commit-message.txt
 
@@ -65,13 +67,17 @@ jobs:
         if: always() && steps.detect.outputs.pending_count != '0'
         run: |
           set -euo pipefail
-          GH_PAT=$(gcloud secrets versions access latest --secret="sdlc-github-org-pat" --project="ernani-demo-argolis")
-          echo "::add-mask::${GH_PAT}"
+          BOT_TOKEN="$(gcloud secrets versions access latest --secret="sdlc-github-app-credentials" --project="ernani-demo-argolis" | python3 scripts/mint_github_app_token.py --stdin)"
+          echo "::add-mask::${BOT_TOKEN}"
+          AUTH_B64="$(printf 'x-access-token:%s' "${BOT_TOKEN}" | base64 -w 0)"
+          echo "::add-mask::${AUTH_B64}"
           git config --local --unset-all http.https://github.com/.extraheader || true
-          git config user.name "Ernani Joppert Pontes Martins"
-          git config user.email "114523+ernani@users.noreply.github.com"
+          git config user.name "sdlc-factory-bot-70819f[bot]"
+          git config user.email "5882938+sdlc-factory-bot-70819f[bot]@users.noreply.github.com"
           for p in active-leases lifecycle-requests teardown-triggers; do
-            if [ -e "$p" ]; then git add -A -- "$p"; fi
+            if [ -e "$p" ] || git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then
+              git add -A -- "$p"
+            fi
           done
           if git diff --cached --quiet; then
             echo "Nada a registrar."
@@ -83,8 +89,16 @@ jobs:
             MSG="chore(lifecycle-receipt): pedidos processados com falha no runner [skip ci]"
           fi
           git commit -m "${MSG}"
-          git pull --rebase "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" main
-          git push "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+          GIT_TERMINAL_PROMPT=0 \
+          git pull --rebase "https://github.com/${GITHUB_REPOSITORY}.git" main
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+          GIT_TERMINAL_PROMPT=0 \
+          git push "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           {
             echo ""
             echo "Commit de recibo: \`${MSG}\`"

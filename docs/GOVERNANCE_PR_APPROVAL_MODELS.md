@@ -44,7 +44,7 @@ Neste modelo, o Agente **não usa o PAT de uma pessoa física**. Ele autentica c
    ```
 5. Habilite a proteção estrita com `required_approving_review_count: 1` e `require_code_owner_reviews: true`:
    - O robô `sdlc-factory-bot[bot]` abre o PR; você revisa e clica normalmente em **Approve** + **Merge**.
-   - **Observação para o Selo HMAC (`provision_workload.sh`):** mantenha também o segredo `sdlc-github-org-pat` (ou configure `MANIFEST_HMAC_SECRET_NAME`) sincronizado entre o Agente e o GitHub Actions WIF para a verificação criptográfica `HMAC-SHA256` do `approval-manifest.json`.
+   - **Observação para o Selo HMAC (`provision_workload.sh`):** configure o segredo dedicado `sdlc-manifest-hmac-secret` (`MANIFEST_HMAC_SECRET_NAME`) sincronizado entre o Agente e o GitHub Actions WIF para a verificação criptográfica `HMAC-SHA256` do `approval-manifest.json`.
 
 ---
 
@@ -53,7 +53,7 @@ Neste modelo, o Agente **não usa o PAT de uma pessoa física**. Ele autentica c
 Quando a organização opta por trabalhar apenas com Fine-Grained PATs sem criar GitHub App:
 
 1. Cria-se uma conta GitHub dedicada de automação (ex.: `@sdlc-automation-bot`) adicionada como membro da organização com permissão de escrita/criação de repositórios.
-2. O Fine-Grained PAT salvo em `sdlc-github-org-pat` é gerado logado na conta `@sdlc-automation-bot`.
+2. O Fine-Grained PAT salvo no Secret Manager da organização (`<org-pat-secret>`) é gerado logado na conta `@sdlc-automation-bot`.
 3. O arquivo `.github/CODEOWNERS` lista apenas os aprovadores humanos (`* @ernani` ou `* @<org>/arquitetura-cloud`).
 4. **Resultado:** `@sdlc-automation-bot` é o criador do PR e qualquer humano listado em `CODEOWNERS` aprova normalmente com `required_approving_review_count: 1`.
 

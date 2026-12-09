@@ -1299,7 +1299,7 @@ class TestPipelineWiring(unittest.TestCase):
             self.skipTest("PyYAML indisponível")
         wf = yaml.safe_load(text)
         on = wf.get("on", wf.get(True))
-        self.assertEqual(on["schedule"], [{"cron": "41 * * * *"}])
+        self.assertEqual(on["schedule"], [{"cron": "*/15 * * * *"}])
         self.assertEqual(wf["permissions"], {"contents": "write", "id-token": "write", "actions": "read"})
         self.assertEqual(wf["concurrency"]["group"], "ttl-teardown-ernani-demo-argolis")
         steps = {s["name"]: s for s in wf["jobs"]["teardown-expired-workloads"]["steps"]}
