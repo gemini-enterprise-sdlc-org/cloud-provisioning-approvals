@@ -431,12 +431,24 @@
         "gov-procurement-isv-radar": 0.867
       },
       "dmv_weighted": false
+    },
+    {
+      "slice_start_epoch": 1797812996,
+      "slice_end_epoch": 1797833478,
+      "slice_hours": 5.6894,
+      "active_slugs": [
+        "gov-procurement-isv-radar"
+      ],
+      "costs_brl": {
+        "gov-procurement-isv-radar": 1.5124
+      },
+      "dmv_weighted": false
     }
   ],
   "totals_by_slug": {
-    "gov-procurement-isv-radar": 78.96
+    "gov-procurement-isv-radar": 80.47
   },
-  "last_updated_epoch": 1797812996,
+  "last_updated_epoch": 1797833478,
   "portfolio_daily_brl": 6.38,
   "portfolio_monthly_brl": 191.4
 }
